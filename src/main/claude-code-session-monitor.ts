@@ -137,7 +137,8 @@ export class ClaudeCodeSessionMonitor {
       old &&
       (old.status !== summary.status ||
         old.messageCount !== summary.messageCount ||
-        old.toolCallCount !== summary.toolCallCount)
+        old.toolCallCount !== summary.toolCallCount ||
+        old.summary !== summary.summary)
     ) {
       this.callbacks.onSessionUpdated?.(summary);
     }
@@ -163,6 +164,12 @@ export class ClaudeCodeSessionMonitor {
         summary.id.toLowerCase().includes(q)
       ) {
         results.push(summary);
+      } else {
+        // Search through prompts
+        const prompts = this.getPrompts(summary.id);
+        if (prompts.some((p) => p.toLowerCase().includes(q))) {
+          results.push(summary);
+        }
       }
     }
 

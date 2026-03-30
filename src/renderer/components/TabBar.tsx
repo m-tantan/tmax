@@ -52,19 +52,39 @@ const Tab: React.FC<TabProps> = ({
     if (e.key === 'Escape') useTerminalStore.getState().startRenaming(null);
   }, [handleRenameSubmit]);
 
-  const terminals = useTerminalStore((s) => s.terminals);
-  const terminal = terminals.get(terminalId);
+  const terminal = useTerminalStore((s) => s.terminals.get(terminalId));
   const isDormant = terminal?.mode === 'dormant';
   const isDetached = terminal?.mode === 'detached';
   const tabColor = terminal?.tabColor;
   const isSelected = useTerminalStore((s) => !!s.selectedTerminalIds[terminalId]);
-  const className = `tab${isActive ? ' active' : ''}${isDormant ? ' dormant' : ''}${isDetached ? ' detached' : ''}${isSelected ? ' selected' : ''}`;
+  const isInGrid = useTerminalStore((s) => !!s.gridTabIds[terminalId]);
+  const viewMode = useTerminalStore((s) => s.viewMode);
+
+  // Check if this tab's AI session needs attention.
+  // Selector returns a primitive string so Zustand skips re-render when status is unchanged.
+  const aiSessionId = terminal?.aiSessionId;
+  const aiStatus = useTerminalStore((s) => {
+    if (!aiSessionId) return null;
+    const copilot = s.copilotSessions.find((x) => x.id === aiSessionId);
+    if (copilot) return copilot.status;
+    const claude = s.claudeCodeSessions.find((x) => x.id === aiSessionId);
+    if (claude) return claude.status;
+    return null;
+  });
+  const needsAttention = aiStatus === 'waitingForUser' || aiStatus === 'awaitingApproval';
+  const isThinking = aiStatus === 'thinking' || aiStatus === 'executingTool';
+
+  const className = `tab${isActive ? ' active' : ''}${isDormant ? ' dormant' : ''}${isDetached ? ' detached' : ''}${isSelected ? ' selected' : ''}${needsAttention ? ' needs-attention' : ''}${isThinking ? ' ai-thinking' : ''}`;
 
   const style: React.CSSProperties = {
     transform: CSS.Transform.toString(transform),
     transition,
     opacity: isDragging ? 0.5 : 1,
-    ...(tabColor ? { background: `${tabColor}55`, borderBottom: `2px solid ${tabColor}` } : {}),
+    ...(tabColor
+      ? isActive
+        ? { background: `${tabColor}cc`, borderBottom: `3px solid ${tabColor}`, color: '#fff', filter: 'brightness(1.2)' }
+        : { background: `${tabColor}44`, borderBottom: `2px solid ${tabColor}80`, color: '#aaa' }
+      : {}),
   };
 
   const handleMouseDown = useCallback(
@@ -93,7 +113,12 @@ const Tab: React.FC<TabProps> = ({
       data-tab-id={terminalId}
       onClick={(e) => {
         if (e.ctrlKey) {
-          useTerminalStore.getState().toggleSelectTerminal(terminalId);
+          const store = useTerminalStore.getState();
+          // First Ctrl+Click: also select the currently focused tab
+          if (Object.keys(store.selectedTerminalIds).length === 0 && store.focusedTerminalId && store.focusedTerminalId !== terminalId) {
+            store.toggleSelectTerminal(store.focusedTerminalId);
+          }
+          store.toggleSelectTerminal(terminalId);
         } else {
           useTerminalStore.getState().clearSelection();
           onActivate();
@@ -123,7 +148,10 @@ const Tab: React.FC<TabProps> = ({
           onClick={(e) => e.stopPropagation()}
         />
       ) : (
-        <span className="tab-title">{title}</span>
+        <>
+          {isInGrid && viewMode === 'grid' && <span className="tab-split-dot" />}
+          <span className="tab-title">{title}</span>
+        </>
       )}
       <button className="close-btn" onClick={handleCloseClick} title="Close">
         &#10005;
@@ -132,12 +160,40 @@ const Tab: React.FC<TabProps> = ({
   );
 };
 
-const TabBar: React.FC<{ vertical?: boolean }> = ({ vertical }) => {
+const TAB_BAR_MIN_WIDTH = 120;
+const TAB_BAR_MAX_WIDTH = 400;
+const TAB_BAR_DEFAULT_WIDTH = 160;
+
+const TabBar: React.FC<{ vertical?: boolean; side?: 'left' | 'right' }> = ({ vertical, side }) => {
   const terminals = useTerminalStore((s) => s.terminals);
   const focusedTerminalId = useTerminalStore((s) => s.focusedTerminalId);
   const renamingId = useTerminalStore((s) => s.renamingTerminalId);
   const tabMenuTerminalId = useTerminalStore((s) => s.tabMenuTerminalId);
   const [contextMenu, setContextMenu] = useState<ContextMenuPosition | null>(null);
+  const [tabBarWidth, setTabBarWidth] = useState(TAB_BAR_DEFAULT_WIDTH);
+  const [resizing, setResizing] = useState(false);
+
+  const handleResizeStart = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = tabBarWidth;
+    setResizing(true);
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const delta = side === 'right' ? startX - moveEvent.clientX : moveEvent.clientX - startX;
+      const newWidth = Math.max(TAB_BAR_MIN_WIDTH, Math.min(TAB_BAR_MAX_WIDTH, startWidth + delta));
+      setTabBarWidth(newWidth);
+    };
+
+    const handleMouseUp = () => {
+      setResizing(false);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+  }, [tabBarWidth]);
 
   // Open/toggle context menu from keyboard shortcut
   useEffect(() => {
@@ -163,7 +219,8 @@ const TabBar: React.FC<{ vertical?: boolean }> = ({ vertical }) => {
     (e: React.MouseEvent, terminalId: TerminalId) => {
       e.preventDefault();
       e.stopPropagation();
-      setContextMenu({ x: e.clientX, y: e.clientY, terminalId });
+      const sel = Object.keys(useTerminalStore.getState().selectedTerminalIds);
+      setContextMenu({ x: e.clientX, y: e.clientY, terminalId, selectedAtOpen: sel });
     },
     []
   );
@@ -173,7 +230,10 @@ const TabBar: React.FC<{ vertical?: boolean }> = ({ vertical }) => {
   const sortStrategy = vertical ? verticalListSortingStrategy : horizontalListSortingStrategy;
 
   return (
-    <div className={`tab-bar${vertical ? ' vertical' : ''}`}>
+    <div
+      className={`tab-bar${vertical ? ' vertical' : ''}${resizing ? ' resizing' : ''}`}
+      style={vertical ? { width: tabBarWidth, minWidth: tabBarWidth } : undefined}
+    >
       <SortableContext items={terminalIds} strategy={sortStrategy}>
         {terminalEntries.map(([id, terminal]) => (
           <Tab
@@ -194,9 +254,11 @@ const TabBar: React.FC<{ vertical?: boolean }> = ({ vertical }) => {
       {contextMenu && (
         <TabContextMenu
           position={contextMenu}
+          selectedAtOpen={contextMenu.selectedAtOpen || []}
           onClose={() => setContextMenu(null)}
         />
       )}
+      {vertical && <div className="tab-bar-resize" onMouseDown={handleResizeStart} />}
     </div>
   );
 };

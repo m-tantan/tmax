@@ -5,6 +5,7 @@ import {
   pointerWithin,
 } from '@dnd-kit/core';
 import { useTerminalStore } from './state/terminal-store';
+import type { CopilotSessionSummary } from '../shared/copilot-types';
 import { useKeybindings } from './hooks/useKeybindings';
 import { useDragTerminal } from './hooks/useDragTerminal';
 import TabBar from './components/TabBar';
@@ -12,12 +13,14 @@ import TilingLayout from './components/TilingLayout';
 import FloatingLayer from './components/FloatingLayer';
 import DropZoneOverlay from './components/DropZoneOverlay';
 import TerminalSwitcher from './components/TerminalSwitcher';
+import PaneHintOverlay from './components/PaneHintOverlay';
 import StatusBar from './components/StatusBar';
 import ShortcutsHelp from './components/ShortcutsHelp';
 import Settings from './components/Settings';
 import CommandPalette from './components/CommandPalette';
 import DirPanel from './components/DirPanel';
 import CopilotPanel from './components/CopilotPanel';
+import DiffReview from './components/DiffReview';
 
 const App: React.FC = () => {
   const loadConfig = useTerminalStore((s) => s.loadConfig);
@@ -27,6 +30,7 @@ const App: React.FC = () => {
   const showShortcuts = useTerminalStore((s) => s.showShortcuts);
   const showCommandPalette = useTerminalStore((s) => s.showCommandPalette);
   const tabBarPosition = useTerminalStore((s) => s.tabBarPosition);
+  const hideTabBar = useTerminalStore((s) => s.hideTabTitles);
 
   useKeybindings();
 
@@ -44,6 +48,10 @@ const App: React.FC = () => {
       try {
         await loadConfig();
         await useTerminalStore.getState().loadDirs();
+        // Load AI session lists before restore so getStartupCommand() can
+        // determine the correct agent (copilot vs claude) for each terminal.
+        await useTerminalStore.getState().loadCopilotSessions();
+        await useTerminalStore.getState().loadClaudeCodeSessions();
         if (cancelled) return;
         if (useTerminalStore.getState().terminals.size === 0) {
           const restored = await useTerminalStore.getState().restoreSession();
@@ -77,6 +85,18 @@ const App: React.FC = () => {
       }
     }, 5000);
 
+    // Renderer heartbeat — logs every 30s so we can detect renderer freezes
+    // vs machine sleep in diagnostic logs.
+    let heartbeatSeq = 0;
+    const heartbeatInterval = setInterval(() => {
+      const s = useTerminalStore.getState();
+      window.terminalAPI.diagLog('renderer:heartbeat', {
+        seq: ++heartbeatSeq,
+        terminals: s.terminals.size,
+        focused: s.focusedTerminalId ?? 'none',
+      });
+    }, 30000);
+
     // Listen for detached windows being closed
     const unsubDetached = window.terminalAPI.onDetachedClosed?.((id: string) => {
       useTerminalStore.getState().reattachTerminal(id);
@@ -87,9 +107,48 @@ const App: React.FC = () => {
       document.removeEventListener('wheel', handleGlobalWheel);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       clearInterval(autoSaveInterval);
+      clearInterval(heartbeatInterval);
       unsubDetached?.();
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Always watch AI sessions so tab titles update even when the panel is closed
+  useEffect(() => {
+    const api = window.terminalAPI as any;
+    api.startCopilotWatching?.();
+    api.startClaudeCodeWatching?.();
+
+    const store = useTerminalStore.getState;
+    const unsubCopilotUpdated = api.onCopilotSessionUpdated?.((session: CopilotSessionSummary) => {
+      store().updateCopilotSession(session);
+    });
+    const unsubCopilotAdded = api.onCopilotSessionAdded?.((session: CopilotSessionSummary) => {
+      store().addCopilotSession(session);
+    });
+    const unsubCopilotRemoved = api.onCopilotSessionRemoved?.((sessionId: string) => {
+      store().removeCopilotSession(sessionId);
+    });
+    const unsubClaudeUpdated = api.onClaudeCodeSessionUpdated?.((session: CopilotSessionSummary) => {
+      store().updateClaudeCodeSession(session);
+    });
+    const unsubClaudeAdded = api.onClaudeCodeSessionAdded?.((session: CopilotSessionSummary) => {
+      store().addClaudeCodeSession(session);
+    });
+    const unsubClaudeRemoved = api.onClaudeCodeSessionRemoved?.((sessionId: string) => {
+      store().removeClaudeCodeSession(sessionId);
+    });
+
+    return () => {
+      api.stopCopilotWatching?.();
+      api.stopClaudeCodeWatching?.();
+      unsubCopilotUpdated?.();
+      unsubCopilotAdded?.();
+      unsubCopilotRemoved?.();
+      unsubClaudeUpdated?.();
+      unsubClaudeAdded?.();
+      unsubClaudeRemoved?.();
+    };
+  }, []);
 
   const draggedTerminal = draggedTerminalId
     ? terminals.get(draggedTerminalId)
@@ -103,31 +162,38 @@ const App: React.FC = () => {
       onDragOver={handleDragOver}
       onDragEnd={handleDragEnd}
     >
-      <div className={`app-shell ${tabBarPosition === 'left' ? 'tab-bar-left' : ''}`}>
-        <TabBar vertical={tabBarPosition === 'left'} />
-        <div className="main-area">
-          <DirPanel />
-          <CopilotPanel />
-          <div className="layout-area">
-            <TilingLayout />
-            <FloatingLayer />
-          <DragOverlay>
-            {activeId && draggedTerminal ? (
-              <div className="drag-overlay-tab">
-                {draggedTerminal.title}
-              </div>
-            ) : null}
-          </DragOverlay>
-            <DropZoneOverlay />
+      <div className={`app-shell tab-bar-${tabBarPosition}`}>
+        {!hideTabBar && tabBarPosition === 'top' && <TabBar />}
+        <div className="content-row">
+          {!hideTabBar && tabBarPosition === 'left' && <TabBar vertical />}
+          <div className="main-area">
+            <DirPanel />
+            <CopilotPanel />
+            <div className="layout-area">
+              <TilingLayout />
+              <FloatingLayer />
+            <DragOverlay>
+              {activeId && draggedTerminal ? (
+                <div className="drag-overlay-tab">
+                  {draggedTerminal.title}
+                </div>
+              ) : null}
+            </DragOverlay>
+              <DropZoneOverlay />
+            </div>
           </div>
+          {!hideTabBar && tabBarPosition === 'right' && <TabBar vertical side="right" />}
         </div>
+        {!hideTabBar && tabBarPosition === 'bottom' && <TabBar />}
         <StatusBar />
         <TerminalSwitcher />
+        <PaneHintOverlay />
         <CommandPalette />
         <Settings />
         {showShortcuts && (
           <ShortcutsHelp onClose={() => useTerminalStore.getState().toggleShortcuts()} />
         )}
+        <DiffReview />
       </div>
     </DndContext>
   );

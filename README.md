@@ -33,6 +33,7 @@ Built with Electron, React, TypeScript, xterm.js, and node-pty.
 - Search across sessions by name, branch, cwd, or summary
 - Desktop notifications when a Copilot session needs approval or input
 - Sessions automatically filtered to last 7 days and deduplicated
+- Configurable base commands for Copilot and Claude Code sessions via Settings > Terminal
 
 **Keyboard-Driven Workflow**
 - Command palette (`Ctrl+Shift+P`) with every action searchable
@@ -108,7 +109,7 @@ Download the latest version from the [Releases page](https://github.com/InbarR/t
 
 - Node.js 18+
 - npm
-- **Windows**: Visual Studio Build Tools (for node-pty native compilation)
+- **Windows**: [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) with "Desktop development with C++" workload (for node-pty native compilation). VS 2025+ is not yet supported by node-gyp — if you only have VS 2025, install the 2022 Build Tools alongside it and set `GYP_MSVS_VERSION=2022` before running `npm install`.
 - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
 - **Linux**: `build-essential`, `python3`, `libx11-dev`, `libxkbfile-dev`
 
@@ -174,6 +175,17 @@ Settings are stored at:
 ```
 
 You can edit this file directly or use the Settings UI (`Ctrl+,`).
+
+### AI Session Commands
+
+The commands used to resume Copilot and Claude Code sessions are configurable in **Settings > Terminal**:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| Copilot Command | `agency copilot` | Base command for Copilot sessions |
+| Claude Code Command | `claude` | Base command for Claude Code sessions |
+
+This lets you use custom aliases (e.g., `frodo` instead of `agency copilot`) or wrapper scripts. The configured command is invoked as `<command> --resume <sessionId>`.
 
 ## License
 

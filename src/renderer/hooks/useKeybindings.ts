@@ -11,7 +11,7 @@ interface KeyCombo {
 
 function parseKeyCombo(combo: string): KeyCombo {
   // Handle special cases: "Ctrl+=" ends with "+" then "=" which splits oddly
-  // Also "Ctrl+-" and "Ctrl+Shift+/" need care
+  // Also "Ctrl+-" and "Ctrl+Shift+?" need care
   const ctrlKey = /\bctrl\b/i.test(combo);
   const shiftKey = /\bshift\b/i.test(combo);
   const altKey = /\balt\b/i.test(combo);
@@ -57,8 +57,9 @@ const DEFAULT_BINDINGS: Record<string, string> = {
   'Ctrl+Shift+E': 'equalizeLayout',
   'Ctrl+,': 'openSettings',
   'Ctrl+Shift+R': 'renameTerminal',
-  'Ctrl+Shift+/': 'showShortcuts',
-  'Ctrl+Shift+G': 'switchTerminal',
+  'Ctrl+Shift+?': 'showShortcuts',
+  'Ctrl+Shift+G': 'switchTerminalList',
+  'Ctrl+Shift+J': 'switchTerminal',
   'Ctrl+Shift+D': 'dirPicker',
   'Ctrl+Shift+P': 'commandPalette',
   'Ctrl+Tab': 'focusNext',
@@ -73,7 +74,11 @@ const DEFAULT_BINDINGS: Record<string, string> = {
   'Ctrl+Shift+Alt+ArrowRight': 'resizeRight',
   'Ctrl+Shift+M': 'tabMenu',
   'Ctrl+Shift+C': 'copilotPanel',
+  'Ctrl+Shift+I': 'showPrompts',
+  'Ctrl+Shift+B': 'hideTabBar',
   'Ctrl+Shift+L': 'cycleGridColumns',
+  'Ctrl+Shift+O': 'colorizeAllTabs',
+  'Ctrl+Shift+U': 'unfreezeTerminal',
 };
 
 export function useKeybindings(): void {
@@ -178,6 +183,9 @@ function dispatchAction(action: string): void {
       }
       break;
     case 'switchTerminal':
+      store.togglePaneHints();
+      break;
+    case 'switchTerminalList':
       store.toggleSwitcher();
       break;
     case 'renameTerminal':
@@ -226,8 +234,20 @@ function dispatchAction(action: string): void {
     case 'copilotPanel':
       store.toggleCopilotPanel();
       break;
+    case 'showPrompts':
+      if (focusedId) store.showPromptsForTerminal(focusedId);
+      break;
+    case 'hideTabBar':
+      store.toggleHideTabTitles();
+      break;
     case 'cycleGridColumns':
       store.cycleGridColumns();
+      break;
+    case 'colorizeAllTabs':
+      store.colorizeAllTabs();
+      break;
+    case 'unfreezeTerminal':
+      if (focusedId) store.unfreezeTerminal(focusedId);
       break;
     case 'moveUp':
     case 'moveDown':

@@ -54,7 +54,9 @@ export interface TerminalInstance {
   pid: number;
   lastProcess: string;
   startupCommand: string;
+  startupCommandSent?: boolean;
   aiSessionId?: string;
+  aiAutoTitle?: boolean;
 }
 
 // ── Configuration ────────────────────────────────────────────────────
@@ -95,6 +97,9 @@ export interface AppConfig {
   keybindings: Keybinding[];
   theme: ThemeConfig;
   terminal: TerminalConfig;
+  copilotCommand?: string;
+  claudeCodeCommand?: string;
+  tabBarPosition?: 'top' | 'bottom' | 'left' | 'right';
 }
 
 // ── Drag & drop ──────────────────────────────────────────────────────

@@ -10,6 +10,7 @@ const shortcuts = [
     { key: 'Ctrl+Shift+W', action: 'Close terminal' },
     { key: 'Ctrl+Shift+R', action: 'Rename terminal' },
     { key: 'Ctrl+Shift+G', action: 'Jump to terminal by name' },
+    { key: 'Ctrl+Shift+J', action: 'Pane hints (press letter to jump)' },
     { key: 'Ctrl+Shift+P', action: 'Command palette' },
     { key: 'Ctrl+Shift+M', action: 'Open tab menu' },
     { key: 'Ctrl+Shift+D', action: 'Go to directory (favorites & recent)' },
@@ -29,7 +30,13 @@ const shortcuts = [
     { key: 'Ctrl+ - / Ctrl+Scroll Down', action: 'Zoom out' },
     { key: 'Ctrl+0', action: 'Reset zoom' },
   ]},
+  { category: 'AI', items: [
+    { key: 'Ctrl+Shift+I', action: 'Jump to prompt in terminal' },
+    { key: 'Ctrl+Shift+C', action: 'AI Sessions panel' },
+  ]},
   { category: 'Other', items: [
+    { key: 'Ctrl+Shift+U', action: 'Unfreeze terminal' },
+    { key: 'Ctrl+Shift+B', action: 'Hide / show tab bar' },
     { key: 'Ctrl+Shift+?', action: 'Show this help' },
     { key: 'Double-click tab', action: 'Rename terminal' },
     { key: 'Right-click tab', action: 'Context menu' },
@@ -40,10 +47,13 @@ const shortcuts = [
 const ShortcutsHelp: React.FC<ShortcutsHelpProps> = ({ onClose }) => {
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
     };
-    document.addEventListener('keydown', handleKey);
-    return () => document.removeEventListener('keydown', handleKey);
+    document.addEventListener('keydown', handleKey, true);
+    return () => document.removeEventListener('keydown', handleKey, true);
   }, [onClose]);
 
   return (

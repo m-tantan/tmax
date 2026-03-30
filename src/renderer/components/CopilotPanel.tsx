@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ReactDOM from 'react-dom';
 import { useTerminalStore } from '../state/terminal-store';
+import { getTerminalEntry } from '../terminal-registry';
 import type { CopilotSessionSummary, CopilotSessionStatus, SessionProvider } from '../../shared/copilot-types';
 
 const MIN_WIDTH = 180;
@@ -59,11 +60,7 @@ function getSubtitle(s: CopilotSessionSummary): string | null {
 
 function sortSessions(sessions: CopilotSessionSummary[]): CopilotSessionSummary[] {
   return [...sessions].sort((a, b) => {
-    // Active (non-idle) sessions first
-    const aActive = a.status !== 'idle' ? 1 : 0;
-    const bActive = b.status !== 'idle' ? 1 : 0;
-    if (aActive !== bActive) return bActive - aActive;
-    // Then by last activity (most recent first)
+    // Sort by last activity time, newest first
     return (b.lastActivityTime || 0) - (a.lastActivityTime || 0);
   });
 }
@@ -95,52 +92,18 @@ const CopilotPanel: React.FC = () => {
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; session: CopilotSessionSummary } | null>(null);
   const [renaming, setRenaming] = useState<{ id: string; provider: SessionProvider; value: string } | null>(null);
   const [summaryOverrides, setSummaryOverrides] = useState<Record<string, string>>({});
-  const [promptsDialog, setPromptsDialog] = useState<{ title: string; prompts: string[] } | null>(null);
+  const [promptsDialog, setPromptsDialog] = useState<{ title: string; prompts: string[]; terminalId: string | null } | null>(null);
   const [showRunningOnly, setShowRunningOnly] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const ctxRef = useRef<HTMLDivElement>(null);
   const renameRef = useRef<HTMLInputElement>(null);
 
-  // Start/stop watching when panel opens/closes
+  // Refresh session lists when panel opens
   useEffect(() => {
     if (!show) return;
-
-    const api = window.terminalAPI as any;
-    api.startCopilotWatching?.();
-    api.startClaudeCodeWatching?.();
     useTerminalStore.getState().loadCopilotSessions();
     useTerminalStore.getState().loadClaudeCodeSessions();
-
-    const unsubCopilotUpdated = api.onCopilotSessionUpdated?.((session: CopilotSessionSummary) => {
-      useTerminalStore.getState().updateCopilotSession(session);
-    });
-    const unsubCopilotAdded = api.onCopilotSessionAdded?.((session: CopilotSessionSummary) => {
-      useTerminalStore.getState().addCopilotSession(session);
-    });
-    const unsubCopilotRemoved = api.onCopilotSessionRemoved?.((sessionId: string) => {
-      useTerminalStore.getState().removeCopilotSession(sessionId);
-    });
-    const unsubClaudeUpdated = api.onClaudeCodeSessionUpdated?.((session: CopilotSessionSummary) => {
-      useTerminalStore.getState().updateClaudeCodeSession(session);
-    });
-    const unsubClaudeAdded = api.onClaudeCodeSessionAdded?.((session: CopilotSessionSummary) => {
-      useTerminalStore.getState().addClaudeCodeSession(session);
-    });
-    const unsubClaudeRemoved = api.onClaudeCodeSessionRemoved?.((sessionId: string) => {
-      useTerminalStore.getState().removeClaudeCodeSession(sessionId);
-    });
-
-    return () => {
-      api.stopCopilotWatching?.();
-      api.stopClaudeCodeWatching?.();
-      unsubCopilotUpdated?.();
-      unsubCopilotAdded?.();
-      unsubCopilotRemoved?.();
-      unsubClaudeUpdated?.();
-      unsubClaudeAdded?.();
-      unsubClaudeRemoved?.();
-    };
   }, [show]);
 
   useEffect(() => {
@@ -162,8 +125,8 @@ const CopilotPanel: React.FC = () => {
   // Merge, deduplicate, and filter sessions
   const filtered = useMemo(() => {
     let all = [
-      ...copilotSessions.map((s) => ({ ...s, provider: s.provider || 'copilot' as const })),
-      ...claudeCodeSessions.map((s) => ({ ...s, provider: s.provider || 'claude-code' as const })),
+      ...copilotSessions.filter((s) => s.messageCount > 0).map((s) => ({ ...s, provider: s.provider || 'copilot' as const })),
+      ...claudeCodeSessions.filter((s) => s.messageCount > 0).map((s) => ({ ...s, provider: s.provider || 'claude-code' as const })),
     ].map((s) => summaryOverrides[s.id] ? { ...s, summary: summaryOverrides[s.id] } : s);
 
     // Filter by provider tab
@@ -176,20 +139,10 @@ const CopilotPanel: React.FC = () => {
       all = all.filter((s) => s.status !== 'idle');
     }
 
-    // Filter by search query
-    if (query.trim()) {
-      const q = query.toLowerCase();
-      all = all.filter(
-        (s) =>
-          (s.summary || '').toLowerCase().includes(q) ||
-          s.repository.toLowerCase().includes(q) ||
-          s.branch.toLowerCase().includes(q) ||
-          s.cwd.toLowerCase().includes(q) ||
-          s.id.toLowerCase().includes(q),
-      );
-    }
+    // When searching, the backend already filters by prompts + metadata,
+    // so no additional local filtering needed
 
-    // Deduplicate by session ID (primary) and cwd+branch+provider (secondary)
+    // Deduplicate by session ID
     const byId = new Map<string, CopilotSessionSummary>();
     for (const s of all) {
       const existing = byId.get(s.id);
@@ -197,25 +150,8 @@ const CopilotPanel: React.FC = () => {
         byId.set(s.id, s);
       }
     }
-    // Also collapse same cwd+branch+provider to most recent (prefer ones with summaries)
-    const byKey = new Map<string, CopilotSessionSummary>();
-    for (const s of sortSessions(Array.from(byId.values()))) {
-      const key = `${s.provider}|${s.cwd}|${s.branch}`;
-      const existing = byKey.get(key);
-      if (!existing) {
-        byKey.set(key, s);
-      } else {
-        // Prefer session with summary; if both have or neither has, keep most recent
-        const existHasSummary = !!existing.summary;
-        const newHasSummary = !!s.summary;
-        if ((!existHasSummary && newHasSummary) ||
-            (existHasSummary === newHasSummary && (s.lastActivityTime || 0) > (existing.lastActivityTime || 0))) {
-          byKey.set(key, s);
-        }
-      }
-    }
 
-    return sortSessions(Array.from(byKey.values()));
+    return sortSessions(Array.from(byId.values()));
   }, [copilotSessions, claudeCodeSessions, query, filterTab, showRunningOnly, summaryOverrides]);
 
   useEffect(() => {
@@ -284,9 +220,19 @@ const CopilotPanel: React.FC = () => {
     } else {
       prompts = await api.getCopilotPrompts(session.id);
     }
+    // Find terminal with matching aiSessionId
+    let matchedTerminalId: string | null = null;
+    const store = useTerminalStore.getState();
+    for (const [tid, t] of store.terminals) {
+      if (t.aiSessionId === session.id) {
+        matchedTerminalId = tid;
+        break;
+      }
+    }
     setPromptsDialog({
       title: summaryOverrides[session.id] || session.summary || getTitle(session),
       prompts: prompts.length > 0 ? prompts : ['(no prompts found)'],
+      terminalId: matchedTerminalId,
     });
     setCtxMenu(null);
   }, [summaryOverrides]);
@@ -328,6 +274,7 @@ const CopilotPanel: React.FC = () => {
     } else {
       store.openCopilotSession(session.id);
     }
+    store.toggleCopilotPanel();
   }, []);
 
   const handleKeyDown = useCallback(
@@ -367,11 +314,51 @@ const CopilotPanel: React.FC = () => {
     store.searchClaudeCodeSessions(value);
   }, []);
 
-  if (!show) return null;
+  // Listen for keybinding-triggered prompts dialog request
+  const promptsRequest = useTerminalStore((s) => s.promptsDialogRequest);
+  useEffect(() => {
+    if (!promptsRequest) return;
+    const { terminalId: tid } = promptsRequest;
+    const store = useTerminalStore.getState();
+    store.clearPromptsDialogRequest();
+    // Find the AI session for this terminal
+    const terminal = store.terminals.get(tid);
+    if (!terminal?.aiSessionId) return;
+    const sessionId = terminal.aiSessionId;
+    // Find session metadata
+    const allSessions = [...store.copilotSessions, ...store.claudeCodeSessions];
+    const session = allSessions.find((s) => s.id === sessionId);
+    if (!session) return;
+    // Load prompts
+    const api = window.terminalAPI as any;
+    const loadPrompts = session.provider === 'claude-code'
+      ? api.getClaudeCodePrompts(sessionId)
+      : api.getCopilotPrompts(sessionId);
+    loadPrompts.then((prompts: string[]) => {
+      setPromptsDialog({
+        title: summaryOverrides[sessionId] || session.summary || getTitle(session),
+        prompts: prompts.length > 0 ? prompts : ['(no prompts found)'],
+        terminalId: tid,
+      });
+    });
+  }, [promptsRequest, summaryOverrides]);
+
+  // Always render the prompts dialog portal (even when panel is hidden)
+  const promptsPortal = promptsDialog && ReactDOM.createPortal(
+    <PromptsDialog
+      title={promptsDialog.title}
+      prompts={promptsDialog.prompts}
+      terminalId={promptsDialog.terminalId}
+      onClose={() => setPromptsDialog(null)}
+    />,
+    document.body,
+  );
+
+  if (!show) return promptsPortal || null;
 
   // Counts for filter tabs (deduplicated)
-  const copilotCount = new Set(copilotSessions.map((s) => `${s.cwd}|${s.branch}`)).size;
-  const claudeCount = new Set(claudeCodeSessions.map((s) => `${s.cwd}|${s.branch}`)).size;
+  const copilotCount = copilotSessions.filter((s) => s.messageCount > 0).length;
+  const claudeCount = claudeCodeSessions.filter((s) => s.messageCount > 0).length;
   const allCount = copilotCount + claudeCount;
 
   return (
@@ -497,7 +484,7 @@ const CopilotPanel: React.FC = () => {
                   )}
                   {hasStats && (
                     <>
-                      <span className="ai-session-stat">{session.messageCount} msgs</span>
+                      <span className="ai-session-stat">{session.messageCount} prompts</span>
                       {session.toolCallCount > 0 && (
                         <span className="ai-session-stat">{session.toolCallCount} tools</span>
                       )}
@@ -517,14 +504,7 @@ const CopilotPanel: React.FC = () => {
         )}
       </div>
 
-      {promptsDialog && ReactDOM.createPortal(
-        <PromptsDialog
-          title={promptsDialog.title}
-          prompts={promptsDialog.prompts}
-          onClose={() => setPromptsDialog(null)}
-        />,
-        document.body,
-      )}
+      {promptsPortal}
 
       {ctxMenu && (
         <div ref={ctxRef} className="context-menu" style={{ left: ctxMenu.x, top: ctxMenu.y, zIndex: 1000 }}>
@@ -565,10 +545,13 @@ const CopilotPanel: React.FC = () => {
 const PromptsDialog: React.FC<{
   title: string;
   prompts: string[];
+  terminalId: string | null;
   onClose: () => void;
-}> = ({ title, prompts, onClose }) => {
+}> = ({ title, prompts, terminalId, onClose }) => {
   const [search, setSearch] = useState('');
+  const [selectedIndex, setSelectedIndex] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     requestAnimationFrame(() => searchRef.current?.focus());
@@ -581,6 +564,62 @@ const PromptsDialog: React.FC<{
     const q = search.toLowerCase();
     return reversed.filter((p) => p.toLowerCase().includes(q));
   }, [reversed, search]);
+
+  // Reset selection when filter changes
+  useEffect(() => { setSelectedIndex(0); }, [filtered]);
+
+  // Scroll selected item into view
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const item = list.children[selectedIndex] as HTMLElement | undefined;
+    item?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex]);
+
+  const jumpToPrompt = useCallback((promptText: string) => {
+    if (!terminalId) return;
+    const entry = getTerminalEntry(terminalId);
+    if (!entry) return;
+    const { searchAddon, terminal } = entry;
+    // Clear any previous search decorations
+    searchAddon.clearDecorations();
+    // Search for the prompt text (first ~80 chars to avoid overly long searches)
+    const query = promptText.slice(0, 80);
+    const opts = {
+      decorations: {
+        matchOverviewRuler: '#888',
+        activeMatchColorOverviewRuler: '#fff',
+        matchBackground: '#585b70',
+        activeMatchBackground: '#89b4fa',
+      },
+    };
+    searchAddon.findPrevious(query, opts);
+    // Close dialog and focus the terminal
+    onClose();
+    requestAnimationFrame(() => terminal.focus());
+  }, [terminalId, onClose]);
+
+  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
+    if (e.key === 'Escape') { onClose(); e.stopPropagation(); return; }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSelectedIndex((i) => Math.min(i + 1, filtered.length - 1));
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSelectedIndex((i) => Math.max(i - 1, 0));
+      return;
+    }
+    if (e.key === 'Enter' && filtered.length > 0) {
+      e.preventDefault();
+      jumpToPrompt(filtered[selectedIndex]);
+      return;
+    }
+    e.stopPropagation();
+  }, [filtered, selectedIndex, jumpToPrompt, onClose]);
+
+  const canJump = !!terminalId;
 
   return (
     <div className="palette-backdrop" onClick={onClose}>
@@ -596,24 +635,27 @@ const PromptsDialog: React.FC<{
           placeholder="Search prompts..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Escape') onClose(); e.stopPropagation(); }}
+          onKeyDown={handleKeyDown}
         />
-        <div className="ai-prompts-list">
-          {filtered.map((p, i) => {
-            const originalIndex = prompts.length - prompts.indexOf(filtered[i]);
-            return (
-              <div key={i} className="ai-prompt-item">
-                <span className="ai-prompt-index">{prompts.length - reversed.indexOf(p)}</span>
-                <span className="ai-prompt-text">{p}</span>
-              </div>
-            );
-          })}
+        <div className="ai-prompts-list" ref={listRef}>
+          {filtered.map((p, i) => (
+            <div
+              key={i}
+              className={`ai-prompt-item${i === selectedIndex ? ' selected' : ''}${canJump ? ' clickable' : ''}`}
+              onClick={() => canJump && jumpToPrompt(p)}
+              onMouseEnter={() => setSelectedIndex(i)}
+            >
+              <span className="ai-prompt-index">{prompts.length - reversed.indexOf(p)}</span>
+              <span className="ai-prompt-text">{p}</span>
+            </div>
+          ))}
           {filtered.length === 0 && (
             <div className="dir-panel-empty">No matching prompts</div>
           )}
         </div>
         <div className="ai-prompts-footer">
           {filtered.length} of {prompts.length} prompts
+          {canJump && <span className="ai-prompts-hint"> · click or Enter to jump</span>}
         </div>
       </div>
     </div>

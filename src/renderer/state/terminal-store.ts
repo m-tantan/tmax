@@ -12,6 +12,24 @@ import type {
   SplitDirection,
 } from './types';
 import type { CopilotSessionSummary } from '../../shared/copilot-types';
+import type { DiffMode } from '../../shared/diff-types';
+
+// ── Tab color palette ────────────────────────────────────────────────
+
+export const TAB_COLORS = [
+  // First 4 = Microsoft logo colors
+  { name: 'Red', value: '#F25022' },
+  { name: 'Green', value: '#7FBA00' },
+  { name: 'Blue', value: '#00A4EF' },
+  { name: 'Yellow', value: '#FFB900' },
+  // Extended palette
+  { name: 'Purple', value: '#aa44ff' },
+  { name: 'Cyan', value: '#00dddd' },
+  { name: 'Pink', value: '#ff44aa' },
+  { name: 'Orange', value: '#ff8800' },
+  { name: 'Gray', value: '#888888' },
+  { name: 'Black', value: '#333333' },
+];
 
 // ── Theme → CSS variable sync ────────────────────────────────────────
 
@@ -303,25 +321,35 @@ interface TerminalStore {
   draggedTerminalId: TerminalId | null;
   nextZIndex: number;
   showSwitcher: boolean;
+  showPaneHints: boolean;
   showShortcuts: boolean;
   showCommandPalette: boolean;
   showSettings: boolean;
-  tabBarPosition: 'top' | 'left';
+  tabBarPosition: 'top' | 'bottom' | 'left' | 'right';
+  hideTabTitles: boolean;
   renamingTerminalId: TerminalId | null;
   viewMode: 'split' | 'focus' | 'grid';
   gridColumns: number; // 0 = auto (sqrt-based), 1..N = fixed column count
   preGridRoot: LayoutNode | null; // saved layout before entering grid mode
   selectedTerminalIds: Record<TerminalId, true>;
+  gridTabIds: Record<TerminalId, true>;
   fontSize: number;
   favoriteDirs: string[];
   recentDirs: string[];
   showDirPicker: boolean;
   tabMenuTerminalId: TerminalId | null;
+  autoColorTabs: boolean;
   showCopilotPanel: boolean;
   copilotSessions: CopilotSessionSummary[];
   claudeCodeSessions: CopilotSessionSummary[];
   copilotSearchQuery: string;
   selectedCopilotSessionId: string | null;
+  // Prompts dialog state
+  promptsDialogRequest: { terminalId: TerminalId } | null;
+  // Diff review state
+  diffReviewOpen: boolean;
+  diffReviewTerminalId: TerminalId | null;
+  diffReviewMode: DiffMode;
 
   // Actions
   loadConfig: () => Promise<void>;
@@ -339,8 +367,10 @@ interface TerminalStore {
   reorderTerminals: (draggedId: TerminalId, overId: TerminalId) => void;
   moveToFloat: (id: TerminalId) => void;
   moveToTiling: (id: TerminalId, targetId?: TerminalId, side?: 'left' | 'right' | 'top' | 'bottom') => void;
+  insertAtRoot: (id: TerminalId, side: 'left' | 'right' | 'top' | 'bottom') => void;
   moveToDormant: (id: TerminalId) => void;
   wakeFromDormant: (id: TerminalId) => void;
+  unfreezeTerminal: (id: TerminalId) => void;
   detachTerminal: (id: TerminalId) => Promise<void>;
   reattachTerminal: (id: TerminalId) => void;
   updateFloatingPanel: (id: TerminalId, partial: Partial<FloatingPanelState>) => void;
@@ -349,17 +379,21 @@ interface TerminalStore {
   focusDirection: (dir: 'left' | 'right' | 'up' | 'down') => void;
   renameTerminal: (id: TerminalId, title: string) => void;
   setTabColor: (id: TerminalId, color: string | undefined) => void;
+  colorizeAllTabs: () => void;
   setDragging: (isDragging: boolean, terminalId?: TerminalId) => void;
   toggleSwitcher: () => void;
+  togglePaneHints: () => void;
   toggleShortcuts: () => void;
   toggleCommandPalette: () => void;
   toggleSettings: () => void;
   updateConfig: (update: Partial<AppConfig>) => Promise<void>;
   toggleTabBarPosition: () => void;
+  toggleHideTabTitles: () => void;
   startRenaming: (id: TerminalId | null) => void;
   toggleViewMode: () => void;
   toggleSelectTerminal: (id: TerminalId) => void;
   clearSelection: () => void;
+  gridSelectedTabs: (ids: TerminalId[]) => void;
   equalizeLayout: () => void;
   cycleGridColumns: () => void;
   moveTerminalDirection: (id: TerminalId, dir: 'up' | 'down' | 'left' | 'right') => void;
@@ -385,6 +419,7 @@ interface TerminalStore {
   searchCopilotSessions: (query: string) => Promise<void>;
   openCopilotSession: (sessionId: string) => Promise<void>;
   setCopilotSessions: (sessions: CopilotSessionSummary[]) => void;
+  updateTerminalTitleFromSession: (session: CopilotSessionSummary, sessionType?: 'copilot' | 'claude') => void;
   addCopilotSession: (session: CopilotSessionSummary) => void;
   updateCopilotSession: (session: CopilotSessionSummary) => void;
   removeCopilotSession: (sessionId: string) => void;
@@ -394,6 +429,14 @@ interface TerminalStore {
   addClaudeCodeSession: (session: CopilotSessionSummary) => void;
   updateClaudeCodeSession: (session: CopilotSessionSummary) => void;
   removeClaudeCodeSession: (sessionId: string) => void;
+  resumeAllSessions: () => void;
+  // Prompts dialog action
+  showPromptsForTerminal: (terminalId: TerminalId) => void;
+  clearPromptsDialogRequest: () => void;
+  // Diff review actions
+  openDiffReview: (terminalId: TerminalId) => void;
+  closeDiffReview: () => void;
+  setDiffReviewMode: (mode: DiffMode) => void;
 }
 
 // Cached session extras (layouts, etc.) so saveSession doesn't need async load
@@ -411,24 +454,32 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   draggedTerminalId: null,
   nextZIndex: 100,
   showSwitcher: false,
+  showPaneHints: false,
   showShortcuts: false,
   showCommandPalette: false,
   showSettings: false,
   showDirPicker: false,
+  autoColorTabs: true,
   showCopilotPanel: false,
+  promptsDialogRequest: null,
   copilotSessions: [],
   claudeCodeSessions: [],
   copilotSearchQuery: '',
   selectedCopilotSessionId: null,
+  diffReviewOpen: false,
+  diffReviewTerminalId: null,
+  diffReviewMode: 'unstaged' as DiffMode,
   tabMenuTerminalId: null,
   favoriteDirs: [],
   recentDirs: [],
-  tabBarPosition: 'top' as 'top' | 'left',
+  tabBarPosition: 'top' as 'top' | 'bottom' | 'left' | 'right',
+  hideTabTitles: false,
   renamingTerminalId: null,
-  viewMode: 'split' as 'split' | 'focus' | 'grid',
+  viewMode: 'grid' as 'split' | 'focus' | 'grid',
   gridColumns: 0,
   preGridRoot: null as LayoutNode | null,
   selectedTerminalIds: {} as Record<TerminalId, true>,
+  gridTabIds: {} as Record<TerminalId, true>,
   fontSize: 14,
 
   // ── Actions ──────────────────────────────────────────────────────
@@ -436,7 +487,10 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   loadConfig: async () => {
     const config = (await window.terminalAPI.getConfig()) as unknown as AppConfig;
     if (config?.theme) applyThemeToChromeVars(config.theme);
-    set({ config });
+    const updates: Record<string, unknown> = { config };
+    if (config?.tabBarPosition) updates.tabBarPosition = config.tabBarPosition;
+    if (typeof (config as any)?.hideTabTitles === 'boolean') updates.hideTabTitles = (config as any).hideTabTitles;
+    set(updates);
   },
 
   createTerminal: async (shellProfileId?: string) => {
@@ -459,6 +513,26 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       rows: 24,
     });
 
+    // Auto-assign a color if colors mode is active — pick the least-used palette color
+    const hasColors = get().autoColorTabs;
+    let tabColor: string | undefined;
+    if (hasColors) {
+      const colorCounts = new Map<string, number>();
+      for (const c of TAB_COLORS) colorCounts.set(c.value, 0);
+      for (const t of terminals.values()) {
+        if (t.tabColor && colorCounts.has(t.tabColor)) {
+          colorCounts.set(t.tabColor, (colorCounts.get(t.tabColor) ?? 0) + 1);
+        }
+      }
+      let minCount = Infinity;
+      for (const [color, count] of colorCounts) {
+        if (count < minCount) {
+          minCount = count;
+          tabColor = color;
+        }
+      }
+    }
+
     const instance: TerminalInstance = {
       id,
       title: profile.name,
@@ -466,6 +540,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       cwd,
       customTitle: false,
       mode: 'tiled',
+      tabColor,
       pid,
       lastProcess: '',
       startupCommand: '',
@@ -480,7 +555,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     if (layout.tilingRoot === null) {
       newRoot = newLeaf;
     } else {
-      // Insert next to the currently focused terminal, or as a right split
+      // Insert next to the last terminal as a right split
       const leafOrder = getLeafOrder(layout.tilingRoot);
       const lastId = leafOrder[leafOrder.length - 1];
       newRoot = insertLeaf(layout.tilingRoot, lastId, id, 'right');
@@ -510,6 +585,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   closeTerminal: async (id: TerminalId) => {
+    const t0 = performance.now();
     const { terminals, layout, focusedTerminalId } = get();
     const instance = terminals.get(id);
     if (!instance) return;
@@ -518,6 +594,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       await window.terminalAPI.closeDetached(id);
     }
     await window.terminalAPI.killPty(id);
+    const t1 = performance.now();
 
     const newTerminals = new Map(terminals);
     newTerminals.delete(id);
@@ -563,6 +640,12 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       layout: { tilingRoot: newRoot, floatingPanels: newFloating },
       focusedTerminalId: newFocus,
       preGridRoot: newPreGridRoot,
+    });
+    window.terminalAPI.diagLog('renderer:close-terminal', {
+      id,
+      killMs: Math.round(t1 - t0),
+      totalMs: Math.round(performance.now() - t0),
+      remaining: newTerminals.size,
     });
   },
 
@@ -657,10 +740,19 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   swapTerminals: (idA: TerminalId, idB: TerminalId) => {
-    const { layout } = get();
+    const { layout, terminals } = get();
     if (!layout.tilingRoot) return;
     const newRoot = swapLeaves(layout.tilingRoot, idA, idB);
-    set({ layout: { ...layout, tilingRoot: newRoot } });
+    // Also swap tab order to keep tab bar in sync with grid positions
+    const entries = Array.from(terminals.entries());
+    const idxA = entries.findIndex(([id]) => id === idA);
+    const idxB = entries.findIndex(([id]) => id === idB);
+    if (idxA !== -1 && idxB !== -1) {
+      [entries[idxA], entries[idxB]] = [entries[idxB], entries[idxA]];
+      set({ layout: { ...layout, tilingRoot: newRoot }, terminals: new Map(entries) });
+    } else {
+      set({ layout: { ...layout, tilingRoot: newRoot } });
+    }
   },
 
   reorderTerminals: (draggedId: TerminalId, overId: TerminalId) => {
@@ -777,7 +869,41 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     });
   },
 
+  insertAtRoot: (id: TerminalId, side: 'left' | 'right' | 'top' | 'bottom') => {
+    const { terminals, layout } = get();
+    if (!layout.tilingRoot) return;
+    const instance = terminals.get(id);
+    if (!instance) return;
+
+    // Remove from floating panels (moveToFloat was called before this)
+    const newFloating = layout.floatingPanels.filter((p) => p.terminalId !== id);
+
+    const direction: SplitDirection = (side === 'left' || side === 'right') ? 'horizontal' : 'vertical';
+    const newLeaf: LayoutLeafNode = { kind: 'leaf', terminalId: id };
+    const isFirst = side === 'left' || side === 'top';
+
+    const newRoot: LayoutSplitNode = {
+      kind: 'split',
+      id: uuidv4(),
+      direction,
+      splitRatio: 0.5,
+      first: isFirst ? newLeaf : layout.tilingRoot,
+      second: isFirst ? layout.tilingRoot : newLeaf,
+    };
+
+    const updatedInstance: TerminalInstance = { ...instance, mode: 'tiled' };
+    const newTerminals = new Map(terminals);
+    newTerminals.set(id, updatedInstance);
+
+    set({
+      terminals: newTerminals,
+      layout: { tilingRoot: newRoot, floatingPanels: newFloating },
+      focusedTerminalId: id,
+    });
+  },
+
   moveToDormant: (id: TerminalId) => {
+    const t0 = performance.now();
     const { terminals, layout, focusedTerminalId } = get();
     const instance = terminals.get(id);
     if (!instance || instance.mode === 'dormant') return;
@@ -809,9 +935,16 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       layout: { tilingRoot: newRoot, floatingPanels: newFloating },
       focusedTerminalId: newFocus,
     });
+    window.terminalAPI.diagLog('renderer:move-to-dormant', {
+      id,
+      ms: Math.round(performance.now() - t0),
+      remaining: newRoot ? getLeafOrder(newRoot).length : 0,
+      newFocus,
+    });
   },
 
   wakeFromDormant: (id: TerminalId) => {
+    const t0 = performance.now();
     const { terminals, layout } = get();
     const instance = terminals.get(id);
     if (!instance || instance.mode !== 'dormant') return;
@@ -864,6 +997,21 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       layout: { ...layout, tilingRoot: newRoot },
       focusedTerminalId: id,
     });
+    window.terminalAPI.diagLog('renderer:wake-from-dormant', {
+      id,
+      ms: Math.round(performance.now() - t0),
+      tiled: newRoot ? getLeafOrder(newRoot).length : 0,
+    });
+  },
+
+  unfreezeTerminal: (id: TerminalId) => {
+    // Force re-focus and resize-ping all PTYs to unfreeze
+    for (const [tid] of get().terminals) {
+      window.terminalAPI.resizePty(tid, 80, 24).catch(() => {});
+    }
+    // Send a focus-in report and briefly toggle DECCKM to unstick input
+    window.terminalAPI.writePty(id, '\x1b[I\x1b[?1h\x1b[?1l');
+    get().setFocus(id);
   },
 
   detachTerminal: async (id: TerminalId) => {
@@ -992,7 +1140,9 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     const instance = terminals.get(id);
     if (!instance) return;
     const newTerminals = new Map(terminals);
-    newTerminals.set(id, { ...instance, title, customTitle: custom ?? instance.customTitle });
+    const updatedInstance = { ...instance, title, customTitle: custom ?? instance.customTitle };
+    if (custom) updatedInstance.aiAutoTitle = false;
+    newTerminals.set(id, updatedInstance);
     set({ terminals: newTerminals });
   },
 
@@ -1005,8 +1155,34 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     set({ terminals: newTerminals });
   },
 
+  colorizeAllTabs: () => {
+    const { terminals, autoColorTabs } = get();
+    const newTerminals = new Map(terminals);
+    if (autoColorTabs) {
+      for (const [id, instance] of newTerminals) {
+        newTerminals.set(id, { ...instance, tabColor: undefined });
+      }
+      set({ terminals: newTerminals, autoColorTabs: false });
+    } else {
+      // First 4 tabs get Microsoft logo colors (in order), rest are shuffled
+      const msColors = TAB_COLORS.slice(0, 4);
+      const rest = [...TAB_COLORS.slice(4)].sort(() => Math.random() - 0.5);
+      let i = 0;
+      for (const [id, instance] of newTerminals) {
+        const color = i < 4 ? msColors[i].value : rest[(i - 4) % rest.length].value;
+        newTerminals.set(id, { ...instance, tabColor: color });
+        i++;
+      }
+      set({ terminals: newTerminals, autoColorTabs: true });
+    }
+  },
+
   toggleSwitcher: () => {
     set((state) => ({ showSwitcher: !state.showSwitcher }));
+  },
+
+  togglePaneHints: () => {
+    set((state) => ({ showPaneHints: !state.showPaneHints }));
   },
 
   toggleShortcuts: () => {
@@ -1033,7 +1209,20 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   toggleTabBarPosition: () => {
-    set((state) => ({ tabBarPosition: state.tabBarPosition === 'top' ? 'left' : 'top' }));
+    const newPos = get().tabBarPosition === 'top' ? 'left' : 'top';
+    set({ tabBarPosition: newPos });
+    get().updateConfig({ tabBarPosition: newPos } as any);
+  },
+
+  setTabBarPosition: (pos: 'top' | 'bottom' | 'left' | 'right') => {
+    set({ tabBarPosition: pos });
+    get().updateConfig({ tabBarPosition: pos } as any);
+  },
+
+  toggleHideTabTitles: () => {
+    const val = !get().hideTabTitles;
+    set({ hideTabTitles: val });
+    get().updateConfig({ hideTabTitles: val } as any);
   },
 
   startRenaming: (id: TerminalId | null) => {
@@ -1043,15 +1232,16 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   toggleViewMode: () => {
     const { viewMode, layout, preGridRoot, gridColumns } = get();
     if (viewMode === 'grid') {
-      // Grid → Focus: restore original tree
+      // Grid → Focus: restore original layout if from "Split Selected"
       const restored = preGridRoot || layout.tilingRoot;
       set({
         viewMode: 'focus',
         layout: { ...layout, tilingRoot: restored },
         preGridRoot: null,
+        gridTabIds: {},
       });
     } else {
-      // Focus/Split → Grid: save current tree and build grid
+      // Focus → Grid: build grid from all terminals
       const root = layout.tilingRoot;
       if (!root) {
         set({ viewMode: 'grid' });
@@ -1080,6 +1270,25 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
 
   clearSelection: () => {
     set({ selectedTerminalIds: {} });
+  },
+
+  gridSelectedTabs: (ids: TerminalId[]) => {
+    if (ids.length < 2) return;
+    const { layout, preGridRoot } = get();
+    const gridRoot = buildGridTree(ids);
+    if (!gridRoot) return;
+    // Save the original layout so we can restore when exiting grid
+    const originalRoot = preGridRoot || layout.tilingRoot;
+    const gridIds: Record<string, true> = {};
+    for (const id of ids) gridIds[id] = true;
+    set({
+      viewMode: 'grid',
+      preGridRoot: originalRoot,
+      layout: { ...layout, tilingRoot: gridRoot },
+      gridTabIds: gridIds,
+      selectedTerminalIds: {},
+      focusedTerminalId: ids[0],
+    });
   },
 
   equalizeLayout: () => {
@@ -1140,12 +1349,21 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   moveTerminalDirection: (id: TerminalId, dir: 'up' | 'down' | 'left' | 'right') => {
-    const { layout } = get();
+    const { layout, terminals } = get();
     if (!layout.tilingRoot) return;
     const neighbor = findDirectionalNeighbor(layout.tilingRoot, id, dir);
     if (neighbor) {
       const newRoot = swapLeaves(layout.tilingRoot, id, neighbor);
-      set({ layout: { ...layout, tilingRoot: newRoot } });
+      // Also swap tab order to keep tab bar in sync with grid positions
+      const entries = Array.from(terminals.entries());
+      const idxA = entries.findIndex(([tid]) => tid === id);
+      const idxB = entries.findIndex(([tid]) => tid === neighbor);
+      if (idxA !== -1 && idxB !== -1) {
+        [entries[idxA], entries[idxB]] = [entries[idxB], entries[idxA]];
+        set({ layout: { ...layout, tilingRoot: newRoot }, terminals: new Map(entries) });
+      } else {
+        set({ layout: { ...layout, tilingRoot: newRoot } });
+      }
     }
   },
 
@@ -1323,8 +1541,12 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   addRecentDir: (dir: string) => {
-    // Only add actual directories, not executable paths
+    // Only add actual directories, not executable paths or garbled terminal output
     if (/\.(exe|cmd|bat|com|ps1|sh|msi|dll)$/i.test(dir)) return;
+    // Reject paths containing ANSI escapes, control chars, or shell operators
+    if (/[\x1b\x00-\x1f]|&&|\|\||[><|'"]/.test(dir)) return;
+    // Must look like a real path (drive letter or unix root)
+    if (!/^[A-Z]:\\/i.test(dir) && !dir.startsWith('/')) return;
     const { recentDirs } = get();
     const filtered = recentDirs.filter((d) => d !== dir);
     const updated = [dir, ...filtered].slice(0, 10);
@@ -1372,12 +1594,25 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   saveSession: async () => {
-    const { terminals, layout, favoriteDirs, recentDirs } = get();
+    const { terminals, layout, favoriteDirs, recentDirs, config, copilotSessions, claudeCodeSessions } = get();
+
+    // For AI sessions, always derive the command from session type to avoid stale
+    // startupCommand (e.g. user opened copilot, exited, then started claude manually).
+    function getStartupCommand(t: TerminalInstance | undefined): string {
+      if (!t) return '';
+      if (t.aiSessionId) {
+        const isCopilot = copilotSessions.some((s) => s.id === t.aiSessionId);
+        if (isCopilot) return `${config?.copilotCommand || 'agency copilot'} --resume ${t.aiSessionId}`;
+        const isClaude = claudeCodeSessions.some((s) => s.id === t.aiSessionId);
+        if (isClaude) return `${config?.claudeCodeCommand || 'claude'} --resume ${t.aiSessionId}`;
+      }
+      return t.startupCommand || '';
+    }
 
     function serializeNode(node: LayoutNode): unknown {
       if (node.kind === 'leaf') {
         const t = terminals.get(node.terminalId);
-        return { kind: 'leaf', terminal: { title: t?.title ?? 'Terminal', shellProfileId: t?.shellProfileId ?? '', cwd: t?.cwd ?? 'C:\\Users' } };
+        return { kind: 'leaf', terminal: { title: t?.title ?? 'Terminal', shellProfileId: t?.shellProfileId ?? '', cwd: t?.cwd ?? 'C:\\Users', startupCommand: getStartupCommand(t), aiSessionId: t?.aiSessionId, aiAutoTitle: t?.aiAutoTitle, tabColor: t?.tabColor, customTitle: t?.customTitle } };
       }
       return { kind: 'split', direction: node.direction, splitRatio: node.splitRatio, first: serializeNode(node.first), second: serializeNode(node.second) };
     }
@@ -1387,10 +1622,11 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       ..._sessionExtras,
       favoriteDirs,
       recentDirs,
+      autoColorTabs: get().autoColorTabs,
       tree: layout.tilingRoot ? serializeNode(layout.tilingRoot) : null,
       floating: layout.floatingPanels.map((p) => {
         const t = terminals.get(p.terminalId);
-        return { terminal: { title: t?.title ?? 'Terminal', shellProfileId: t?.shellProfileId ?? '', cwd: t?.cwd ?? 'C:\\Users' }, x: p.x, y: p.y, width: p.width, height: p.height };
+        return { terminal: { title: t?.title ?? 'Terminal', shellProfileId: t?.shellProfileId ?? '', cwd: t?.cwd ?? 'C:\\Users', startupCommand: getStartupCommand(t), aiSessionId: t?.aiSessionId, aiAutoTitle: t?.aiAutoTitle, tabColor: t?.tabColor, customTitle: t?.customTitle }, x: p.x, y: p.y, width: p.width, height: p.height };
       }),
     };
     _sessionExtras = data;
@@ -1403,12 +1639,16 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     // Cache session extras (layouts, etc.) so saveSession doesn't need async load
     _sessionExtras = { ...session };
 
+    if (typeof session.autoColorTabs === 'boolean') {
+      set({ autoColorTabs: session.autoColorTabs });
+    }
+
     const { config } = get();
     if (!config) return false;
 
     // New tree format
     if (session.tree || session.floating) {
-      async function createTerm(info: { title: string; shellProfileId: string; cwd: string }): Promise<{ id: TerminalId; instance: TerminalInstance } | null> {
+      async function createTerm(info: { title: string; shellProfileId: string; cwd: string; startupCommand?: string; aiSessionId?: string; aiAutoTitle?: boolean; tabColor?: string; customTitle?: boolean }): Promise<{ id: TerminalId; instance: TerminalInstance } | null> {
         const profile = config!.shells.find((s) => s.id === info.shellProfileId) ?? config!.shells[0];
         if (!profile) return null;
         const id = uuidv4();
@@ -1421,7 +1661,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
           const { pid } = await window.terminalAPI.createPty({
             id, shellPath: profile.path, args: profile.args, cwd, env: profile.env, cols: 80, rows: 24,
           });
-          return { id, instance: { id, title: info.title || profile.name, customTitle: !!info.title, shellProfileId: profile.id, cwd, mode: 'tiled' as const, pid, lastProcess: '', startupCommand: info.startupCommand || '' } };
+          return { id, instance: { id, title: info.title || profile.name, customTitle: info.customTitle ?? !!info.title, shellProfileId: profile.id, cwd, mode: 'tiled' as const, pid, lastProcess: '', startupCommand: info.startupCommand || '', aiSessionId: info.aiSessionId, aiAutoTitle: info.aiAutoTitle, tabColor: info.tabColor } };
         } catch { return null; }
       }
 
@@ -1501,6 +1741,14 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     });
   },
 
+  // ── Prompts dialog actions ─────────────────────────────────────────
+  showPromptsForTerminal: (terminalId: TerminalId) => {
+    set({ promptsDialogRequest: { terminalId } });
+  },
+  clearPromptsDialogRequest: () => {
+    set({ promptsDialogRequest: null });
+  },
+
   // ── Copilot panel actions ──────────────────────────────────────────
   toggleCopilotPanel: () => {
     set((s) => ({ showCopilotPanel: !s.showCopilotPanel }));
@@ -1523,6 +1771,15 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   openCopilotSession: async (sessionId: string) => {
+    // If a terminal with this session is already open, just focus it
+    const { terminals: existingTerminals } = get();
+    for (const [id, inst] of existingTerminals) {
+      if (inst.aiSessionId === sessionId) {
+        set({ focusedTerminalId: id });
+        return;
+      }
+    }
+
     const session = await (window.terminalAPI as any).getCopilotSession(sessionId);
     if (!session) return;
 
@@ -1553,7 +1810,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       || (session.workspace?.repository ? session.workspace.repository.split('/').pop() : null)
       || session.workspace?.name
       || sessionId.slice(0, 8);
-    const title = `Copilot: ${displayName}`;
+    const title = displayName;
 
     const instance: TerminalInstance = {
       id,
@@ -1561,10 +1818,11 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       shellProfileId: profileId,
       cwd: termCwd,
       customTitle: true,
+      aiAutoTitle: true,
       mode: 'tiled',
       pid,
       lastProcess: '',
-      startupCommand: `agency copilot --resume ${sessionId}`,
+      startupCommand: `${config.copilotCommand || 'agency copilot'} --resume ${sessionId}`,
       aiSessionId: sessionId,
     };
 
@@ -1579,10 +1837,24 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       const order = getLeafOrder(layout.tilingRoot);
       newRoot = insertLeaf(layout.tilingRoot, order[order.length - 1], id, 'right');
     }
+
+    // In grid mode, also update preGridRoot and rebuild the grid
+    const { viewMode, preGridRoot, gridColumns } = get();
+    let newPreGridRoot = preGridRoot;
+    if (viewMode === 'grid') {
+      if (preGridRoot) {
+        const preOrder = getLeafOrder(preGridRoot);
+        newPreGridRoot = insertLeaf(preGridRoot, preOrder[preOrder.length - 1], id, 'right');
+      }
+      const allIds = getLeafOrder(newRoot);
+      newRoot = buildGridTree(allIds, gridColumns || undefined) || newRoot;
+    }
+
     set({
       terminals: newTerminals,
       layout: { ...layout, tilingRoot: newRoot },
       focusedTerminalId: id,
+      preGridRoot: newPreGridRoot,
     });
   },
 
@@ -1590,16 +1862,81 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     set({ copilotSessions: sessions });
   },
 
+  updateTerminalTitleFromSession: (session: CopilotSessionSummary, sessionType?: 'copilot' | 'claude') => {
+    if (!session.summary) return;
+    const { terminals } = get();
+    const newTerminals = new Map(terminals);
+    let changed = false;
+
+    // Check if any terminal already has this session linked
+    let alreadyLinked = false;
+    for (const [, instance] of terminals) {
+      if (instance.aiSessionId === session.id) {
+        alreadyLinked = true;
+        break;
+      }
+    }
+
+    for (const [id, inst] of terminals) {
+      let current = inst;
+      // Match by explicit aiSessionId
+      let matched = current.aiSessionId === session.id;
+
+      // Auto-link: if no terminal has this session yet, match by cwd + process name.
+      // Only link if the process type matches the session type to avoid cross-linking
+      // (e.g. copilot monitor linking a terminal running claude code).
+      if (!matched && !alreadyLinked && !current.aiSessionId && session.cwd) {
+        const proc = current.lastProcess.toLowerCase();
+        const titleLower = current.title.toLowerCase();
+        const isCopilotProc = (s: string) => s.includes('copilot') || s.includes('agency') || s.includes('frodo');
+        const isClaudeProc = (s: string) => s.includes('claude') || s === 'cc';
+        let isMatchingProcess = false;
+        if (sessionType === 'copilot') {
+          isMatchingProcess = isCopilotProc(proc) || isCopilotProc(titleLower);
+        } else if (sessionType === 'claude') {
+          isMatchingProcess = isClaudeProc(proc) || isClaudeProc(titleLower);
+        } else {
+          // Fallback: match any AI process
+          const isAiAgent = (s: string) => isClaudeProc(s) || isCopilotProc(s);
+          isMatchingProcess = isAiAgent(proc) || isAiAgent(titleLower);
+        }
+        const normCwd = (p: string) => p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+        if (isMatchingProcess && normCwd(current.cwd) === normCwd(session.cwd)) {
+          // Link this terminal to the session; preserve existing custom title
+          current = { ...current, aiSessionId: session.id, aiAutoTitle: !current.customTitle, customTitle: true };
+          newTerminals.set(id, current);
+          alreadyLinked = true;
+          matched = true;
+          changed = true;
+        }
+      }
+
+      if (matched && current.aiAutoTitle) {
+        // Strip XML/HTML tags from summary (e.g. slash command markup)
+        const clean = session.summary.replace(/<[^>]+>/g, '').trim();
+        const summary = clean.length > 60 ? clean.slice(0, 57) + '...' : clean;
+        const title = summary || current.title;
+        if (current.title !== title) {
+          newTerminals.set(id, { ...newTerminals.get(id)!, title });
+          changed = true;
+        }
+      }
+    }
+    if (changed) set({ terminals: newTerminals });
+  },
+
   addCopilotSession: (session: CopilotSessionSummary) => {
     set((s) => ({
       copilotSessions: [...s.copilotSessions.filter((x) => x.id !== session.id), session],
     }));
+    get().updateTerminalTitleFromSession(session, 'copilot');
   },
 
   updateCopilotSession: (session: CopilotSessionSummary) => {
     set((s) => ({
       copilotSessions: s.copilotSessions.map((x) => (x.id === session.id ? session : x)),
     }));
+    get().updateTerminalTitleFromSession(session, 'copilot');
   },
 
   removeCopilotSession: (sessionId: string) => {
@@ -1626,6 +1963,15 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   },
 
   openClaudeCodeSession: async (sessionId: string) => {
+    // If a terminal with this session is already open, just focus it
+    const { terminals: existingTerminals } = get();
+    for (const [id, inst] of existingTerminals) {
+      if (inst.aiSessionId === sessionId) {
+        set({ focusedTerminalId: id });
+        return;
+      }
+    }
+
     const session = await (window.terminalAPI as any).getClaudeCodeSession(sessionId);
     if (!session) return;
 
@@ -1651,7 +1997,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     });
 
     const displayName = session.summary || sessionId.slice(0, 8);
-    const title = `Claude: ${displayName}`;
+    const title = displayName;
 
     const instance: TerminalInstance = {
       id,
@@ -1659,10 +2005,11 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       shellProfileId: profileId,
       cwd: termCwd,
       customTitle: true,
+      aiAutoTitle: true,
       mode: 'tiled',
       pid,
       lastProcess: '',
-      startupCommand: `claude --resume ${sessionId}`,
+      startupCommand: `${config.claudeCodeCommand || 'claude'} --resume ${sessionId}`,
       aiSessionId: sessionId,
     };
 
@@ -1677,10 +2024,24 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
       const order = getLeafOrder(layout.tilingRoot);
       newRoot = insertLeaf(layout.tilingRoot, order[order.length - 1], id, 'right');
     }
+
+    // In grid mode, also update preGridRoot and rebuild the grid
+    const { viewMode, preGridRoot, gridColumns } = get();
+    let newPreGridRoot = preGridRoot;
+    if (viewMode === 'grid') {
+      if (preGridRoot) {
+        const preOrder = getLeafOrder(preGridRoot);
+        newPreGridRoot = insertLeaf(preGridRoot, preOrder[preOrder.length - 1], id, 'right');
+      }
+      const allIds = getLeafOrder(newRoot);
+      newRoot = buildGridTree(allIds, gridColumns || undefined) || newRoot;
+    }
+
     set({
       terminals: newTerminals,
       layout: { ...layout, tilingRoot: newRoot },
       focusedTerminalId: id,
+      preGridRoot: newPreGridRoot,
     });
   },
 
@@ -1688,17 +2049,54 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
     set((s) => ({
       claudeCodeSessions: [...s.claudeCodeSessions.filter((x) => x.id !== session.id), session],
     }));
+    get().updateTerminalTitleFromSession(session, 'claude');
   },
 
   updateClaudeCodeSession: (session: CopilotSessionSummary) => {
     set((s) => ({
       claudeCodeSessions: s.claudeCodeSessions.map((x) => (x.id === session.id ? session : x)),
     }));
+    get().updateTerminalTitleFromSession(session, 'claude');
   },
 
   removeClaudeCodeSession: (sessionId: string) => {
     set((s) => ({
       claudeCodeSessions: s.claudeCodeSessions.filter((x) => x.id !== sessionId),
     }));
+  },
+
+  resumeAllSessions: () => {
+    const { terminals, config, copilotSessions, claudeCodeSessions } = get();
+    for (const [id, t] of terminals) {
+      // Skip terminals that already have a running process (not just a shell prompt)
+      if (!t.aiSessionId && !t.startupCommand) continue;
+      // Determine the resume command
+      let cmd = t.startupCommand;
+      if (!cmd && t.aiSessionId) {
+        const isCopilot = copilotSessions.some((s) => s.id === t.aiSessionId);
+        if (isCopilot) {
+          cmd = `${config?.copilotCommand || 'agency copilot'} --resume ${t.aiSessionId}`;
+        } else {
+          const isClaude = claudeCodeSessions.some((s) => s.id === t.aiSessionId);
+          if (isClaude) {
+            cmd = `${config?.claudeCodeCommand || 'claude'} --resume ${t.aiSessionId}`;
+          }
+        }
+      }
+      if (cmd) {
+        window.terminalAPI.writePty(id, cmd + '\r');
+      }
+    }
+  },
+
+  // ── Diff review actions ───────────────────────────────────────────
+  openDiffReview: (terminalId: TerminalId) => {
+    set({ diffReviewOpen: true, diffReviewTerminalId: terminalId, diffReviewMode: 'unstaged' });
+  },
+  closeDiffReview: () => {
+    set({ diffReviewOpen: false, diffReviewTerminalId: null });
+  },
+  setDiffReviewMode: (mode: DiffMode) => {
+    set({ diffReviewMode: mode });
   },
 }));

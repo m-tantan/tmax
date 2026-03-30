@@ -1,10 +1,69 @@
-import React, { useEffect, useRef, useCallback, useState } from 'react';
+import React, { useEffect, useRef, useCallback, useState, useReducer } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { SearchAddon } from '@xterm/addon-search';
 import { useTerminalStore } from '../state/terminal-store';
+import { registerTerminal, unregisterTerminal } from '../terminal-registry';
 import '@xterm/xterm/css/xterm.css';
+
+function ago(ts: number): string {
+  if (!ts) return 'never';
+  const s = (Date.now() - ts) / 1000;
+  if (s < 60) return `${s.toFixed(1)}s ago`;
+  return `${Math.floor(s / 60)}m ago`;
+}
+
+interface DiagnosticsOverlayProps {
+  terminalId: string;
+  diagRef: React.RefObject<{ keystrokeCount: number; lastKeystrokeTime: number; outputEventCount: number; lastOutputTime: number; outputBytes: number; focusEventCount: number; lastFocusTime: number }>;
+  mainDiag: { pid: number; writeCount: number; lastWriteTime: number; dataCount: number; lastDataTime: number; dataBytes: number } | null;
+  logPath: string;
+  onClose: () => void;
+}
+
+const DiagnosticsOverlay: React.FC<DiagnosticsOverlayProps> = ({ terminalId, diagRef, mainDiag, logPath, onClose }) => {
+  const d = diagRef.current;
+  const xtermEl = document.activeElement;
+  const xtermFocused = xtermEl?.tagName === 'TEXTAREA' && xtermEl.closest('.xterm-helper-textarea') !== null ||
+    xtermEl?.classList.contains('xterm-helper-textarea');
+  const winFocused = document.hasFocus();
+
+  return (
+    <div className="terminal-diag-overlay" onMouseDown={(e) => e.stopPropagation()}>
+      <div className="terminal-diag-header">
+        <span>Diagnostics · {terminalId.slice(0, 8)}</span>
+        <button className="terminal-diag-close" onClick={onClose}>✕</button>
+      </div>
+      <table className="terminal-diag-table">
+        <tbody>
+          <tr><td>window focused</td><td className={winFocused ? 'diag-ok' : 'diag-warn'}>{winFocused ? 'yes' : 'NO'}</td></tr>
+          <tr><td>xterm focused</td><td className={xtermFocused ? 'diag-ok' : 'diag-warn'}>{xtermFocused ? 'yes' : 'NO'}</td></tr>
+          <tr><td colSpan={2} className="diag-section">Renderer</td></tr>
+          <tr><td>keystrokes → IPC</td><td>{d.keystrokeCount} · {ago(d.lastKeystrokeTime)}</td></tr>
+          <tr><td>output events ← IPC</td><td>{d.outputEventCount} · {ago(d.lastOutputTime)}</td></tr>
+          <tr><td>output bytes</td><td>{d.outputBytes.toLocaleString()}</td></tr>
+          <tr><td>focus events</td><td>{d.focusEventCount} · {ago(d.lastFocusTime)}</td></tr>
+          <tr><td colSpan={2} className="diag-section">Main process (PTY)</td></tr>
+          {mainDiag ? <>
+            <tr><td>PID</td><td>{mainDiag.pid}</td></tr>
+            <tr><td>write calls → PTY</td><td>{mainDiag.writeCount} · {ago(mainDiag.lastWriteTime)}</td></tr>
+            <tr><td>data events ← PTY</td><td>{mainDiag.dataCount} · {ago(mainDiag.lastDataTime)}</td></tr>
+            <tr><td>data bytes</td><td>{mainDiag.dataBytes.toLocaleString()}</td></tr>
+          </> : <tr><td colSpan={2} className="diag-warn">PTY not found (exited?)</td></tr>}
+        </tbody>
+      </table>
+      {logPath && (
+        <div className="terminal-diag-logpath">
+          <span className="terminal-diag-logpath-label">log:</span>
+          <span className="terminal-diag-logpath-value" title={logPath}>{logPath}</span>
+          <button className="terminal-diag-copy-btn" onClick={() => window.terminalAPI.clipboardWrite(logPath)} title="Copy path">⧉</button>
+        </div>
+      )}
+      <div className="terminal-diag-hint">Ctrl+Shift+` to close · refreshes every 500ms</div>
+    </div>
+  );
+};
 
 interface TerminalPanelProps {
   terminalId: string;
@@ -19,14 +78,45 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResult, setSearchResult] = useState<{ resultIndex: number; resultCount: number } | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [showDiag, setShowDiag] = useState(false);
+  const [, tickDiag] = useReducer((x: number) => x + 1, 0);
+  const diagRef = useRef({ keystrokeCount: 0, lastKeystrokeTime: 0, outputEventCount: 0, lastOutputTime: 0, outputBytes: 0, focusEventCount: 0, lastFocusTime: 0 });
+  const mainDiagRef = useRef<{ pid: number; writeCount: number; lastWriteTime: number; dataCount: number; lastDataTime: number; dataBytes: number } | null>(null);
+  const logPathRef = useRef<string>('');
 
   const config = useTerminalStore((s) => s.config);
   const focusedTerminalId = useTerminalStore((s) => s.focusedTerminalId);
   const fontSize = useTerminalStore((s) => s.fontSize);
+  // Track overlay state to re-focus xterm when overlays close
+  const anyOverlayOpen = useTerminalStore((s) =>
+    s.showCommandPalette || s.showSettings || s.showSwitcher || s.showShortcuts || s.showCopilotPanel || s.showDirPicker
+  );
+  const aiResumeCommandRef = useRef<string>('');
+  const aiSessionStartedRef = useRef(false);
   const isFocused = focusedTerminalId === terminalId;
 
   const handleFocus = useCallback(() => {
+    const prevFocused = useTerminalStore.getState().focusedTerminalId;
     useTerminalStore.getState().setFocus(terminalId);
+    diagRef.current.focusEventCount++;
+    diagRef.current.lastFocusTime = Date.now();
+    window.terminalAPI.diagLog('renderer:focus-gained', { terminalId });
+    // Always re-focus xterm textarea — the store won't trigger a re-focus
+    // if this panel is already the focused one (isFocused won't change)
+    try {
+      terminalRef.current?.focus();
+    } catch { /* terminal may be disposed */ }
+    // Ensure DEC focus reporting reaches the PTY even if xterm.js lost
+    // its internal focus-reporting state (e.g. after a pane split/resize).
+    // Without this, Copilot CLI stays in isFocused=false and drops input.
+    // Only inject when actually switching between two terminals — not on
+    // first focus (prevFocused=null) to avoid stray sequences.
+    if (prevFocused && prevFocused !== terminalId) {
+      window.terminalAPI.writePty(prevFocused, '\x1b[O');
+      window.terminalAPI.diagLog('renderer:focus-inject-out', { terminalId: prevFocused });
+      window.terminalAPI.writePty(terminalId, '\x1b[I');
+      window.terminalAPI.diagLog('renderer:focus-inject-in', { terminalId });
+    }
   }, [terminalId]);
 
   useEffect(() => {
@@ -68,6 +158,7 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
     term.loadAddon(searchAddon);
 
     searchAddonRef.current = searchAddon;
+    registerTerminal(terminalId, term, searchAddon);
 
     searchAddon.onDidChangeResults((e) => {
       if (e) {
@@ -80,17 +171,28 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
     // Keyboard shortcuts handled inside terminal
     term.attachCustomKeyEventHandler((event) => {
       if (event.type !== 'keydown') return true;
+      // Ctrl+Shift+`: toggle diagnostics overlay
+      if (event.ctrlKey && event.shiftKey && event.key === '`') {
+        setShowDiag((v) => !v);
+        return false;
+      }
       // Ctrl+F: open search
       if (event.ctrlKey && !event.shiftKey && (event.key === 'f' || event.key === 'F')) {
         setShowSearch(true);
         requestAnimationFrame(() => searchInputRef.current?.focus());
         return false;
       }
-      // Ctrl+V or Ctrl+Shift+V: paste
-      if (event.ctrlKey && (event.key === 'v' || event.key === 'V')) {
+      // Ctrl+V / Cmd+V or Ctrl+Shift+V: paste
+      if ((event.ctrlKey || event.metaKey) && (event.key === 'v' || event.key === 'V')) {
         event.preventDefault(); // Stop browser native paste (would cause double paste)
-        const text = window.terminalAPI.clipboardRead();
-        if (text) window.terminalAPI.writePty(terminalId, text);
+        if (window.terminalAPI.clipboardHasImage()) {
+          window.terminalAPI.clipboardSaveImage().then((filePath) => {
+            window.terminalAPI.writePty(terminalId, filePath);
+          });
+        } else {
+          const text = window.terminalAPI.clipboardRead();
+          if (text) window.terminalAPI.writePty(terminalId, text);
+        }
         return false;
       }
       // Ctrl+C with selection: copy instead of SIGINT
@@ -104,6 +206,21 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
         const sel = term.getSelection();
         if (sel) window.terminalAPI.clipboardWrite(sel);
         return false;
+      }
+      // Ctrl+Arrow: send win32-input-mode key events so CMD and other shells
+      // that don't understand VT sequences can handle word navigation (#19)
+      // Format: CSI Vk;Sc;Uc;Kd;Cs;Rc _
+      if (event.ctrlKey && !event.altKey) {
+        const arrowMap: Record<string, [number, number]> = {
+          'ArrowLeft': [37, 75], 'ArrowRight': [39, 77],
+          'ArrowUp': [38, 72], 'ArrowDown': [40, 80],
+        };
+        const arrow = arrowMap[event.key];
+        if (arrow) {
+          const cs = 8 | (event.shiftKey ? 16 : 0); // LEFT_CTRL + optional SHIFT
+          window.terminalAPI.writePty(terminalId, `\x1b[${arrow[0]};${arrow[1]};0;1;${cs};1_`);
+          return false;
+        }
       }
       // Ctrl+Enter / Shift+Enter: send win32-input-mode key events
       // Format: CSI Vk;Sc;Uc;Kd;Cs;Rc _ (VK_RETURN=13, ScanCode=28)
@@ -133,26 +250,81 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
 
     // Write data to PTY when user types
     const dataDisposable = term.onData((data) => {
+      diagRef.current.keystrokeCount++;
+      diagRef.current.lastKeystrokeTime = Date.now();
+      window.terminalAPI.diagLog('renderer:keystroke', { terminalId, bytes: data.length });
       window.terminalAPI.writePty(terminalId, data);
     });
 
-    // Receive data from PTY
+    // Receive data from PTY — batch writes via rAF to avoid saturating the
+    // renderer event loop during output bursts (e.g. after system resume).
+    let pendingData = '';
+    let rafScheduled = false;
+    const flushPendingData = () => {
+      rafScheduled = false;
+      if (pendingData) {
+        term.write(pendingData);
+        pendingData = '';
+      }
+    };
     const unsubscribePtyData = window.terminalAPI.onPtyData(
       (id: string, data: string) => {
         if (id === terminalId) {
-          term.write(data);
-          // Parse cwd from PowerShell prompt "PS C:\path>" or cmd prompt "C:\path>"
-          const psMatch = data.match(/PS ([A-Z]:\\[^>]*?)>/i);
-          const cmdMatch = data.match(/^([A-Z]:\\[^>]*?)>/im);
-          const dir = psMatch?.[1] || cmdMatch?.[1];
-          if (dir) {
+          diagRef.current.outputEventCount++;
+          diagRef.current.lastOutputTime = Date.now();
+          diagRef.current.outputBytes += data.length;
+          pendingData += data;
+          if (!rafScheduled) {
+            rafScheduled = true;
+            requestAnimationFrame(flushPendingData);
+          }
+          // ── CWD detection ──────────────────────────────────────────
+          // 1. OSC 7 (standard): \x1b]7;file:///C:/path\x07
+          // 2. OSC 9;9 (ConPTY/Windows Terminal): \x1b]9;9;C:\path\x07
+          // 3. Prompt regex fallback: "PS C:\path>" or "C:\path>"
+          let detectedDir: string | null = null;
+
+          // Try OSC 7 (file URI)
+          const osc7Match = data.match(/\x1b\]7;file:\/\/[^/]*\/([^\x07\x1b]+)(?:\x07|\x1b\\)/);
+          if (osc7Match) {
+            detectedDir = decodeURIComponent(osc7Match[1]).replace(/\//g, '\\');
+          }
+
+          // Try OSC 9;9 (Windows Terminal / ConPTY)
+          if (!detectedDir) {
+            const osc9Match = data.match(/\x1b\]9;9;([^\x07\x1b]+)(?:\x07|\x1b\\)/);
+            if (osc9Match) {
+              detectedDir = osc9Match[1];
+            }
+          }
+
+          // Fallback: parse prompt text for standard PS/cmd prompts
+          if (!detectedDir) {
+            const clean = data
+              .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')   // OSC sequences
+              .replace(/\x1b\[[?]?[0-9;]*[A-Za-z]/g, '')            // CSI sequences (including ?25h/l)
+              .replace(/\x1b[^[\]].?/g, '');                         // Other short escapes
+            const psMatch = clean.match(/PS ([A-Z]:\\[^>]*?)>\s*$/im);
+            const cmdMatch = clean.match(/^([A-Z]:\\[^>]*?)>\s*$/im);
+            detectedDir = psMatch?.[1] || cmdMatch?.[1] || null;
+          }
+
+          if (detectedDir) {
             const store = useTerminalStore.getState();
             const terminal = store.terminals.get(terminalId);
-            if (terminal && terminal.cwd !== dir) {
+            if (terminal && terminal.cwd !== detectedDir) {
               const newTerminals = new Map(store.terminals);
-              newTerminals.set(terminalId, { ...terminal, cwd: dir });
+              newTerminals.set(terminalId, { ...terminal, cwd: detectedDir });
               useTerminalStore.setState({ terminals: newTerminals });
-              store.addRecentDir(dir);
+              store.addRecentDir(detectedDir);
+            }
+            // Shell prompt appeared after AI session exited — pre-fill resume command
+            if (aiSessionStartedRef.current && aiResumeCommandRef.current) {
+              aiSessionStartedRef.current = false;
+              const resumeCmd = aiResumeCommandRef.current;
+              setTimeout(() => {
+                window.terminalAPI.writePty(terminalId, resumeCmd);
+              }, 200);
             }
           }
         }
@@ -161,10 +333,12 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
 
     // Handle PTY exit — auto-close after brief delay
     const unsubscribePtyExit = window.terminalAPI.onPtyExit(
-      (id: string, _exitCode: number | undefined) => {
+      (id: string, exitCode: number | undefined) => {
         if (id === terminalId) {
+          window.terminalAPI.diagLog('renderer:pty-exit-received', { terminalId, exitCode });
           term.write('\r\n\x1b[90m[Process exited]\x1b[0m\r\n');
           setTimeout(() => {
+            window.terminalAPI.diagLog('renderer:close-terminal-start', { terminalId });
             useTerminalStore.getState().closeTerminal(terminalId);
           }, 500);
         }
@@ -173,17 +347,24 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
 
     // Send startup command if set (for layout restore)
     const termInstance = useTerminalStore.getState().terminals.get(terminalId);
-    if (termInstance?.startupCommand) {
+    if (termInstance?.startupCommand && !termInstance.startupCommandSent) {
       const cmd = termInstance.startupCommand;
+      // Save resume command for AI sessions so we can pre-fill it on exit
+      if (termInstance.aiSessionId) {
+        aiResumeCommandRef.current = cmd;
+      }
       setTimeout(() => {
         window.terminalAPI.writePty(terminalId, cmd + '\r');
+        if (termInstance.aiSessionId) {
+          aiSessionStartedRef.current = true;
+        }
       }, 1500);
-      // Clear after firing so it doesn't re-run on session restore
+      // Mark as sent so it doesn't re-run on hot reload, but keep the value for session save
       const store = useTerminalStore.getState();
       const newTerminals = new Map(store.terminals);
       const t = newTerminals.get(terminalId);
       if (t) {
-        newTerminals.set(terminalId, { ...t, startupCommand: '' });
+        newTerminals.set(terminalId, { ...t, startupCommandSent: true });
         useTerminalStore.setState({ terminals: newTerminals });
       }
     }
@@ -200,13 +381,13 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
         processName = (processName.split(sep).pop() || processName).replace(/\.(exe|cmd|bat|com)$/i, '');
         const updates: Partial<typeof terminal> = { lastProcess: processName };
         // If the title looks like a directory path, update cwd and track in recents
-        // Only accept paths that don't end with a file extension (i.e. actual folders)
-        const trimmed = rawTitle.trim();
+        // Strip ANSI escape sequences and only accept clean paths
+        const trimmed = rawTitle.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
         const looksLikePath = /^[A-Z]:\\/i.test(trimmed) || trimmed.startsWith('/');
         const hasFileExtension = /\.\w{1,5}$/i.test(trimmed);
         if (looksLikePath && !hasFileExtension) {
-          updates.cwd = rawTitle.trim();
-          store.addRecentDir(rawTitle.trim());
+          updates.cwd = trimmed;
+          store.addRecentDir(trimmed);
         }
         const newTerminals = new Map(store.terminals);
         newTerminals.set(terminalId, { ...terminal, ...updates });
@@ -230,21 +411,40 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
       }
     });
 
-    // Focus tracking via textarea focus
+    // Focus tracking via textarea focus/blur
     const textareaEl = containerRef.current.querySelector('textarea');
+    const handleBlur = () => {
+      window.terminalAPI.diagLog('renderer:focus-lost', { terminalId });
+      // Re-focus if this terminal is still the active one AND nothing else explicitly took
+      // focus. Check document.activeElement instead of overlay visibility flags — a panel
+      // being visible (e.g. Copilot sidebar) doesn't mean it holds keyboard focus.
+      requestAnimationFrame(() => {
+        if (useTerminalStore.getState().focusedTerminalId !== terminalId) return;
+        const active = document.activeElement;
+        const somethingElseTookFocus = active && active !== document.body && !containerRef.current?.contains(active);
+        if (!somethingElseTookFocus) {
+          try { terminalRef.current?.focus(); } catch { /* disposed */ }
+        }
+      });
+    };
     if (textareaEl) {
       textareaEl.addEventListener('focus', handleFocus);
+      textareaEl.addEventListener('blur', handleBlur);
     }
 
-    // ResizeObserver for fit
+    // ResizeObserver for fit — debounced to avoid rapid resize races
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const resizeObserver = new ResizeObserver(() => {
-      try {
-        fitAddon.fit();
-        const { cols, rows } = term;
-        window.terminalAPI.resizePty(terminalId, cols, rows);
-      } catch {
-        // Ignore resize errors during teardown
-      }
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        try {
+          fitAddon.fit();
+          const { cols, rows } = term;
+          window.terminalAPI.resizePty(terminalId, cols, rows);
+        } catch {
+          // Ignore resize errors during teardown
+        }
+      }, 100);
     });
     resizeObserver.observe(containerRef.current);
 
@@ -271,8 +471,14 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
         window.terminalAPI.clipboardWrite(term.getSelection());
         term.clearSelection();
       } else {
-        const text = window.terminalAPI.clipboardRead();
-        if (text) window.terminalAPI.writePty(terminalId, text);
+        if (window.terminalAPI.clipboardHasImage()) {
+          window.terminalAPI.clipboardSaveImage().then((filePath) => {
+            window.terminalAPI.writePty(terminalId, filePath);
+          });
+        } else {
+          const text = window.terminalAPI.clipboardRead();
+          if (text) window.terminalAPI.writePty(terminalId, text);
+        }
       }
     };
     // Use capture phase to intercept before any other handler
@@ -287,10 +493,12 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
       unsubscribePtyExit();
       if (textareaEl) {
         textareaEl.removeEventListener('focus', handleFocus);
+        textareaEl.removeEventListener('blur', handleBlur);
       }
       containerEl.removeEventListener('wheel', handleWheel);
       containerEl.removeEventListener('contextmenu', handleContextMenu, true);
       titleDisposable.dispose();
+      unregisterTerminal(terminalId);
       term.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
@@ -310,14 +518,15 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
     } catch { /* terminal may be disposed */ }
   }, [fontSize, terminalId]);
 
-  // Programmatic focus when this terminal becomes focused in the store
+  // Programmatic focus when this terminal becomes focused in the store,
+  // or when overlays close (to restore DEC focus reporting for Copilot CLI)
   useEffect(() => {
     try {
-      if (isFocused && terminalRef.current) {
+      if (isFocused && !anyOverlayOpen && terminalRef.current) {
         terminalRef.current.focus();
       }
     } catch { /* terminal may be disposed */ }
-  }, [isFocused]);
+  }, [isFocused, anyOverlayOpen]);
 
   // Re-focus xterm when the OS window regains focus (alt-tab back)
   useEffect(() => {
@@ -332,6 +541,43 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
     window.addEventListener('focus', handleWindowFocus);
     return () => window.removeEventListener('focus', handleWindowFocus);
   }, [isFocused]);
+
+  // Re-fit terminals and re-focus when returning from sleep/lock/idle
+  // This wakes up stalled ConPTY processes via the resize signal
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.hidden) return;
+      try {
+        if (fitAddonRef.current && terminalRef.current) {
+          fitAddonRef.current.fit();
+          const { cols, rows } = terminalRef.current;
+          window.terminalAPI.resizePty(terminalId, cols, rows);
+        }
+        if (isFocused && terminalRef.current) {
+          terminalRef.current.focus();
+        }
+      } catch { /* terminal may be disposed */ }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [isFocused, terminalId]);
+
+  // Poll main-process PTY stats when diagnostics overlay is open
+  useEffect(() => {
+    if (!showDiag) return;
+    if (!logPathRef.current) {
+      window.terminalAPI.getDiagLogPath().then((p) => { logPathRef.current = p; });
+    }
+    const refresh = () => {
+      window.terminalAPI.getPtyDiag(terminalId).then((stats) => {
+        mainDiagRef.current = stats;
+        tickDiag();
+      });
+    };
+    refresh();
+    const id = setInterval(refresh, 500);
+    return () => clearInterval(id);
+  }, [showDiag, terminalId]);
 
   // Apply tab color or default color as terminal background tint via CSS overlay
   const title = useTerminalStore((s) => s.terminals.get(terminalId)?.title);
@@ -360,7 +606,21 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
   const className = `terminal-panel${isFocused ? ' focused' : ''}`;
 
   return (
-    <div className={className} onMouseDown={handleFocus}>
+    <div
+      className={className}
+      data-terminal-id={terminalId}
+      onMouseDownCapture={(e) => {
+        if (!isFocused) {
+          // This click is a pane-switch click, not a TUI interaction.
+          // Stop it before xterm sees it so it isn't forwarded to the PTY as a
+          // mouse event (which causes mouse-reporting apps like Claude CLI to
+          // shift their internal focus away from the input field).
+          e.stopPropagation();
+          window.terminalAPI.diagLog('renderer:pane-switch-click-suppressed', { terminalId });
+        }
+        handleFocus();
+      }}
+    >
       {showSearch && (
         <div className="terminal-search-bar">
           <input
@@ -396,7 +656,31 @@ const TerminalPanel: React.FC<TerminalPanelProps> = ({ terminalId }) => {
         </div>
       )}
       {title && <div className="terminal-pane-title">{title}</div>}
+      {showDiag && <DiagnosticsOverlay terminalId={terminalId} diagRef={diagRef} mainDiag={mainDiagRef.current} logPath={logPathRef.current} onClose={() => setShowDiag(false)} />}
       <div ref={containerRef} className="xterm-container" />
+      <button
+        className="terminal-diff-btn"
+        title="Open diff review"
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          useTerminalStore.getState().openDiffReview(terminalId);
+        }}
+      >&#9998;</button>
+      <button
+        className="terminal-refocus-btn"
+        title="Re-focus terminal (use if stuck)"
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          try {
+            if (fitAddonRef.current) fitAddonRef.current.fit();
+            if (terminalRef.current) {
+              const { cols, rows } = terminalRef.current;
+              window.terminalAPI.resizePty(terminalId, cols, rows);
+              terminalRef.current.focus();
+            }
+          } catch { /* terminal may be disposed */ }
+        }}
+      >&#8635;</button>
       {bgTint && <div className="terminal-color-overlay" style={{ background: bgTint + '18' }} />}
     </div>
   );

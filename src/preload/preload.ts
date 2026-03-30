@@ -1,5 +1,15 @@
 import { contextBridge, ipcRenderer, clipboard } from 'electron';
 import { IPC } from '../shared/ipc-channels';
+import type { DiffMode, DiffResult, AnnotatedFile } from '../shared/diff-types';
+
+export interface PtyDiag {
+  pid: number;
+  writeCount: number;
+  lastWriteTime: number;
+  dataCount: number;
+  lastDataTime: number;
+  dataBytes: number;
+}
 
 export interface TerminalAPI {
   createPty(opts: {
@@ -20,10 +30,20 @@ export interface TerminalAPI {
   setConfig(key: string, value: unknown): Promise<void>;
   clipboardRead(): string;
   clipboardWrite(text: string): void;
+  clipboardHasImage(): boolean;
+  clipboardSaveImage(): Promise<string>;
   getAppVersion(): Promise<string>;
-  getVersionUpdate(): Promise<{ current: string; latest: string; url: string } | null>;
-  checkForUpdates(): Promise<{ current: string; latest: string; url: string } | null>;
-  onNewVersionAvailable(cb: (info: { current: string; latest: string; url: string }) => void): () => void;
+  getVersionUpdate(): Promise<{ status: string; current: string; latest?: string; url?: string; error?: string; releaseNotes?: string } | null>;
+  checkForUpdates(): void;
+  restartAndUpdate(): void;
+  onUpdateStatusChanged(cb: (info: { status: string; current: string; latest?: string; url?: string; error?: string; releaseNotes?: string }) => void): () => void;
+  getPtyDiag(id: string): Promise<PtyDiag | null>;
+  diagLog(event: string, data?: Record<string, unknown>): void;
+  getDiagLogPath(): Promise<string>;
+  // ── Diff editor ──────────────────────────────────────────────────
+  diffResolveGitRoot(cwd: string): Promise<string>;
+  diffGetDiff(cwd: string, mode: DiffMode): Promise<DiffResult>;
+  diffGetAnnotatedFile(cwd: string, filePath: string, mode: DiffMode): Promise<AnnotatedFile>;
 }
 
 const terminalAPI: TerminalAPI = {
@@ -77,6 +97,16 @@ const terminalAPI: TerminalAPI = {
 
   clipboardWrite(text: string) {
     clipboard.writeText(text);
+  },
+
+  clipboardHasImage() {
+    return !clipboard.readImage().isEmpty();
+  },
+
+  clipboardSaveImage() {
+    const png = clipboard.readImage().toPNG();
+    const base64 = png.toString('base64');
+    return ipcRenderer.invoke(IPC.CLIPBOARD_SAVE_IMAGE, base64);
   },
 
   openConfigFile() {
@@ -237,17 +267,46 @@ const terminalAPI: TerminalAPI = {
   },
 
   checkForUpdates() {
-    return ipcRenderer.invoke(IPC.VERSION_CHECK_NOW);
+    ipcRenderer.send(IPC.VERSION_CHECK_NOW);
   },
 
-  onNewVersionAvailable(cb: (info: { current: string; latest: string; url: string }) => void): () => void {
-    const listener = (_event: Electron.IpcRendererEvent, info: { current: string; latest: string; url: string }) => {
+  restartAndUpdate() {
+    ipcRenderer.send(IPC.VERSION_RESTART_AND_UPDATE);
+  },
+
+  getPtyDiag(id: string) {
+    return ipcRenderer.invoke(IPC.PTY_GET_DIAG, id);
+  },
+
+  diagLog(event: string, data?: Record<string, unknown>) {
+    ipcRenderer.send(IPC.DIAG_LOG, event, data);
+  },
+
+  getDiagLogPath() {
+    return ipcRenderer.invoke(IPC.DIAG_GET_LOG_PATH);
+  },
+
+  onUpdateStatusChanged(cb: (info: { status: string; current: string; latest?: string; url?: string; error?: string }) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, info: { status: string; current: string; latest?: string; url?: string; error?: string }) => {
       cb(info);
     };
-    ipcRenderer.on(IPC.VERSION_NEW_AVAILABLE, listener);
+    ipcRenderer.on(IPC.VERSION_UPDATE_STATUS, listener);
     return () => {
-      ipcRenderer.removeListener(IPC.VERSION_NEW_AVAILABLE, listener);
+      ipcRenderer.removeListener(IPC.VERSION_UPDATE_STATUS, listener);
     };
+  },
+
+  // ── Diff editor ──────────────────────────────────────────────────
+  diffResolveGitRoot(cwd: string) {
+    return ipcRenderer.invoke(IPC.DIFF_RESOLVE_GIT_ROOT, cwd);
+  },
+
+  diffGetDiff(cwd: string, mode: DiffMode) {
+    return ipcRenderer.invoke(IPC.DIFF_GET_DIFF, cwd, mode);
+  },
+
+  diffGetAnnotatedFile(cwd: string, filePath: string, mode: DiffMode) {
+    return ipcRenderer.invoke(IPC.DIFF_GET_ANNOTATED_FILE, cwd, filePath, mode);
   },
 
 };

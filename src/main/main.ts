@@ -1,4 +1,6 @@
-import { app, BrowserWindow, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, powerMonitor, session, shell } from 'electron';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import Store from 'electron-store';
 import { PtyManager } from './pty-manager';
@@ -10,6 +12,37 @@ import { notifyCopilotSession, clearNotificationCooldowns } from './copilot-noti
 import { ClaudeCodeSessionMonitor } from './claude-code-session-monitor';
 import { ClaudeCodeSessionWatcher } from './claude-code-session-watcher';
 import { VersionChecker } from './version-checker';
+import { initDiagLogger, getDiagLogPath, diagLog } from './diag-logger';
+import { GitDiffService, resolveGitRoot } from './git-diff-service';
+import type { DiffMode } from '../shared/diff-types';
+
+// Handle Squirrel.Windows lifecycle events (install, update, uninstall)
+// Must be at the top before any other initialization
+if (process.platform === 'win32') {
+  const squirrelArg = process.argv[1];
+  if (squirrelArg === '--squirrel-install' || squirrelArg === '--squirrel-updated') {
+    // Create/update desktop and start menu shortcuts
+    const { execSync } = require('child_process');
+    const path = require('path');
+    const updateExe = path.resolve(path.dirname(process.execPath), '..', 'Update.exe');
+    const exeName = path.basename(process.execPath);
+    try {
+      execSync(`"${updateExe}" --createShortcut="${exeName}"`);
+    } catch { /* ignore */ }
+    app.quit();
+  } else if (squirrelArg === '--squirrel-uninstall') {
+    const { execSync } = require('child_process');
+    const path = require('path');
+    const updateExe = path.resolve(path.dirname(process.execPath), '..', 'Update.exe');
+    const exeName = path.basename(process.execPath);
+    try {
+      execSync(`"${updateExe}" --removeShortcut="${exeName}"`);
+    } catch { /* ignore */ }
+    app.quit();
+  } else if (squirrelArg === '--squirrel-obsolete') {
+    app.quit();
+  }
+}
 
 declare const MAIN_WINDOW_VITE_DEV_SERVER_URL: string | undefined;
 declare const MAIN_WINDOW_VITE_NAME: string;
@@ -22,6 +55,7 @@ let copilotWatcher: CopilotSessionWatcher | null = null;
 let claudeCodeMonitor: ClaudeCodeSessionMonitor | null = null;
 let claudeCodeWatcher: ClaudeCodeSessionWatcher | null = null;
 let versionChecker: VersionChecker | null = null;
+let clipboardTempDir: string | null = null;
 const sessionStore = new Store({ name: 'tmax-session' });
 const detachedWindows = new Map<string, BrowserWindow>();
 
@@ -52,6 +86,23 @@ function createWindow(): void {
   });
 
   mainWindow.setMenuBarVisibility(false);
+
+  // Content-Security-Policy — prevent XSS, eval, and unauthorized remote resources
+  const isDev = !!MAIN_WINDOW_VITE_DEV_SERVER_URL;
+  const scriptSrc = isDev ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'" : "script-src 'self'";
+  const connectSrc = isDev ? "connect-src 'self' ws://localhost:* http://localhost:*" : "connect-src 'self'";
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [
+          `default-src 'self'; ${scriptSrc}; style-src 'self' 'unsafe-inline'; ` +
+          `img-src 'self' data:; font-src 'self' data:; ${connectSrc}; ` +
+          `object-src 'none'; base-uri 'none';`,
+        ],
+      },
+    });
+  });
 
   mainWindow.once('ready-to-show', () => {
     console.log('Window ready-to-show, displaying...');
@@ -142,7 +193,16 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     IPC.PTY_CREATE,
     (_event, opts: { id: string; shellPath: string; args: string[]; cwd: string; env?: Record<string, string>; cols: number; rows: number }) => {
-      return ptyManager!.create(opts);
+      // Validate shell path against configured profiles to prevent arbitrary exec
+      const shells = configStore!.get('shells');
+      const profile = shells.find((s: { path: string }) => s.path === opts.shellPath);
+      if (!profile) {
+        throw new Error(`Shell path not in configured profiles: ${opts.shellPath}`);
+      }
+      // Clamp cols/rows to reasonable bounds
+      const cols = Math.max(1, Math.min(500, opts.cols || 80));
+      const rows = Math.max(1, Math.min(200, opts.rows || 24));
+      return ptyManager!.create({ ...opts, args: profile.args, cols, rows });
     }
   );
 
@@ -159,6 +219,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.on(IPC.PTY_WRITE, (_event, id: string, data: string) => {
     ptyManager!.write(id, data);
+  });
+
+  ipcMain.handle(IPC.PTY_GET_DIAG, (_event, id: string) => {
+    return ptyManager?.getStats(id) ?? null;
+  });
+
+  ipcMain.on(IPC.DIAG_LOG, (_event, event: string, data?: Record<string, unknown>) => {
+    diagLog(event, data);
+  });
+
+  ipcMain.handle(IPC.DIAG_GET_LOG_PATH, () => {
+    return getDiagLogPath();
   });
 
   ipcMain.handle(IPC.CONFIG_GET, () => {
@@ -324,8 +396,42 @@ function registerIpcHandlers(): void {
     return versionChecker?.getUpdateInfo() ?? null;
   });
 
-  ipcMain.handle(IPC.VERSION_CHECK_NOW, () => {
-    return versionChecker?.checkNow() ?? null;
+  ipcMain.on(IPC.VERSION_CHECK_NOW, () => {
+    versionChecker?.checkNow();
+  });
+
+  ipcMain.on(IPC.VERSION_RESTART_AND_UPDATE, () => {
+    versionChecker?.restartAndUpdate();
+  });
+
+  ipcMain.handle(IPC.CLIPBOARD_SAVE_IMAGE, (_event, base64Png: string) => {
+    if (!clipboardTempDir) {
+      clipboardTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmax-clipboard-'));
+    }
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const rand = Math.random().toString(36).slice(2, 10);
+    const filePath = path.join(clipboardTempDir, `clipboard-${timestamp}-${rand}.png`);
+    fs.writeFileSync(filePath, Buffer.from(base64Png, 'base64'), { mode: 0o600 });
+    return filePath;
+  });
+
+  // ── Diff editor IPC handlers ────────────────────────────────────────
+  const diffService = new GitDiffService();
+
+  ipcMain.handle(IPC.DIFF_RESOLVE_GIT_ROOT, async (_event, cwd: string) => {
+    return resolveGitRoot(cwd);
+  });
+
+  ipcMain.handle(IPC.DIFF_GET_CODE_CHANGES, async (_event, cwd: string, mode: DiffMode) => {
+    return diffService.getCodeChanges(cwd, mode);
+  });
+
+  ipcMain.handle(IPC.DIFF_GET_DIFF, async (_event, cwd: string, mode: DiffMode) => {
+    return diffService.getDiff(cwd, mode);
+  });
+
+  ipcMain.handle(IPC.DIFF_GET_ANNOTATED_FILE, async (_event, cwd: string, filePath: string, mode: DiffMode) => {
+    return diffService.getAnnotatedFile(cwd, filePath, mode);
   });
 }
 
@@ -402,6 +508,7 @@ process.on('uncaughtException', (error) => {
 app.whenReady().then(() => {
   try {
     Menu.setApplicationMenu(null);
+    initDiagLogger();
     setupConfigStore();
     console.log('Config store ready');
     setupPtyManager();
@@ -426,9 +533,20 @@ app.whenReady().then(() => {
       createWindow();
     }
   });
+
+  // Wake up ConPTY processes after system resume from sleep/hibernate
+  powerMonitor.on('resume', () => {
+    diagLog('system:resume');
+    console.log('System resumed from sleep, pinging all PTYs');
+    ptyManager?.resizeAll();
+  });
 });
 
 app.on('window-all-closed', async () => {
+  // Clean up clipboard temp dir
+  if (clipboardTempDir) {
+    try { fs.rmSync(clipboardTempDir, { recursive: true }); } catch { /* ignore */ }
+  }
   ptyManager?.killAll();
   await copilotWatcher?.stop();
   copilotMonitor?.dispose();

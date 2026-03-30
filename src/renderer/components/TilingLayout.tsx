@@ -1,4 +1,5 @@
 import React from 'react';
+import { useDroppable } from '@dnd-kit/core';
 import { useTerminalStore } from '../state/terminal-store';
 import type { LayoutNode, LayoutSplitNode } from '../state/types';
 import TerminalPanel from './TerminalPanel';
@@ -33,8 +34,8 @@ const TilingNode: React.FC<TilingNodeProps> = ({ node }) => {
           flexShrink: 0,
           overflow: 'hidden',
           display: 'flex',
-          minWidth: isHorizontal ? 0 : undefined,
-          minHeight: !isHorizontal ? 0 : undefined,
+          minWidth: isHorizontal ? 120 : undefined,
+          minHeight: !isHorizontal ? 60 : undefined,
         }}
       >
         <TilingNode node={splitNode.first} />
@@ -50,13 +51,36 @@ const TilingNode: React.FC<TilingNodeProps> = ({ node }) => {
           flexShrink: 0,
           overflow: 'hidden',
           display: 'flex',
-          minWidth: isHorizontal ? 0 : undefined,
-          minHeight: !isHorizontal ? 0 : undefined,
+          minWidth: isHorizontal ? 120 : undefined,
+          minHeight: !isHorizontal ? 60 : undefined,
         }}
       >
         <TilingNode node={splitNode.second} />
       </div>
     </div>
+  );
+};
+
+/** Thin drop zone on the edge of the layout area for full-height/width drops */
+const RootEdgeZone: React.FC<{ side: string; className: string; label: string }> = ({ side, className, label }) => {
+  const { isOver, setNodeRef } = useDroppable({ id: `drop:root:${side}` });
+  return (
+    <div ref={setNodeRef} className={`root-edge-zone ${className}${isOver ? ' active' : ''}`}>
+      {isOver && <span className="drop-label">{label}</span>}
+    </div>
+  );
+};
+
+const RootDropZones: React.FC = () => {
+  const isDragging = useTerminalStore((s) => s.isDragging);
+  if (!isDragging) return null;
+  return (
+    <>
+      <RootEdgeZone side="left" className="root-zone-left" label="← Full Left" />
+      <RootEdgeZone side="right" className="root-zone-right" label="Full Right →" />
+      <RootEdgeZone side="top" className="root-zone-top" label="↑ Full Top" />
+      <RootEdgeZone side="bottom" className="root-zone-bottom" label="Full Bottom ↓" />
+    </>
   );
 };
 
@@ -73,15 +97,17 @@ const TilingLayout: React.FC = () => {
     );
   }
 
-  if (viewMode === 'focus' && focusedTerminalId) {
-    return (
-      <div className="tiling-leaf">
-        <TerminalPanel terminalId={focusedTerminalId} />
-      </div>
-    );
-  }
-
-  return <TilingNode node={tilingRoot} />;
+  // Always render a stable wrapper div so React never unmounts the TilingNode tree
+  // on mode changes. Changing the root element type (div vs TilingNode) would cause
+  // a full remount, destroying xterm instances and losing input focus.
+  // In focus mode the CSS class hides non-focused panes via visibility tricks.
+  // In normal mode display:contents makes the wrapper transparent to layout.
+  return (
+    <div className={viewMode === 'focus' ? 'tiling-focus-mode' : 'tiling-normal-mode'}>
+      <TilingNode node={tilingRoot} />
+      <RootDropZones />
+    </div>
+  );
 };
 
 export default TilingLayout;

@@ -17,6 +17,9 @@ jobs:
           - os: windows-latest
             platform: win32
             arch: x64
+          - os: windows-latest
+            platform: win32
+            arch: arm64
           - os: macos-latest
             platform: darwin
             arch: x64
@@ -77,6 +80,16 @@ jobs:
         run: |
           codesign --force --deep --sign - out/tmax-darwin-${{ matrix.arch }}/tmax.app
 
+      # Rename Windows setup exe to include architecture
+      - name: Rename Windows installer
+        if: matrix.platform == 'win32'
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          for f in out/make/squirrel.windows/${{ matrix.arch }}/*.exe; do
+            mv "$f" "$(dirname "$f")/tmax-${VERSION}-${{ matrix.arch }}-Setup.exe"
+          done
+
       # Create portable ZIP for Windows
       - name: Create Windows portable ZIP
         if: matrix.platform == 'win32'
@@ -95,6 +108,7 @@ jobs:
             out/make/**/*.deb
             out/make/**/*.rpm
             out/make/**/*.nupkg
+            out/make/**/RELEASES
             out/*.zip
           if-no-files-found: warn
 
@@ -137,6 +151,8 @@ jobs:
             artifacts/**/*.dmg
             artifacts/**/*.deb
             artifacts/**/*.rpm
+            artifacts/**/*.nupkg
+            artifacts/**/RELEASES
           draft: false
           prerelease: false
           generate_release_notes: true

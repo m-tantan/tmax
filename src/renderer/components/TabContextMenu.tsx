@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { useTerminalStore } from '../state/terminal-store';
+import ReactDOM from 'react-dom';
+import { useTerminalStore, TAB_COLORS } from '../state/terminal-store';
 import type { TerminalId } from '../state/types';
 
 export interface ContextMenuPosition {
@@ -10,10 +11,11 @@ export interface ContextMenuPosition {
 
 interface TabContextMenuProps {
   position: ContextMenuPosition;
+  selectedAtOpen: string[];
   onClose: () => void;
 }
 
-const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) => {
+const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, selectedAtOpen, onClose }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState('');
@@ -22,6 +24,7 @@ const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) =>
   const store = useTerminalStore.getState;
   const terminal = useTerminalStore((s) => s.terminals.get(position.terminalId));
   const config = useTerminalStore((s) => s.config);
+  const hasAnyColor = useTerminalStore((s) => s.autoColorTabs);
 
   // Close on outside click or Escape
   useEffect(() => {
@@ -45,6 +48,24 @@ const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) =>
       document.removeEventListener('keydown', handleKey, true);
     };
   }, [onClose]);
+
+  // Adjust position if menu overflows viewport
+  const [adjustedPos, setAdjustedPos] = useState({ x: position.x, y: position.y });
+  useEffect(() => {
+    if (!menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    const pad = 4;
+    let { x, y } = position;
+    // Keep right edge within viewport
+    if (x + rect.width > window.innerWidth - pad) {
+      x = Math.max(pad, window.innerWidth - rect.width - pad);
+    }
+    // Keep bottom edge within viewport
+    if (y + rect.height > window.innerHeight - pad) {
+      y = Math.max(pad, window.innerHeight - rect.height - pad);
+    }
+    setAdjustedPos({ x, y });
+  }, [position]);
 
   // Focus input when renaming
   useEffect(() => {
@@ -115,17 +136,6 @@ const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) =>
   const [startupCmdValue, setStartupCmdValue] = useState('');
   const startupInputRef = useRef<HTMLInputElement>(null);
 
-  const TAB_COLORS = [
-    { name: 'Red', value: '#ff4444' },
-    { name: 'Green', value: '#44ff44' },
-    { name: 'Blue', value: '#4488ff' },
-    { name: 'Orange', value: '#ff8800' },
-    { name: 'Purple', value: '#aa44ff' },
-    { name: 'Cyan', value: '#00dddd' },
-    { name: 'Pink', value: '#ff44aa' },
-    { name: 'Yellow', value: '#ffdd00' },
-  ];
-
   const handleToggleDormant = useCallback(() => {
     if (isDormant) {
       store().wakeFromDormant(position.terminalId);
@@ -135,11 +145,11 @@ const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) =>
     onClose();
   }, [position.terminalId, isDormant, onClose]);
 
-  return (
+  return ReactDOM.createPortal(
     <div
       ref={menuRef}
       className="context-menu"
-      style={{ left: position.x, top: position.y }}
+      style={{ left: adjustedPos.x, top: adjustedPos.y }}
     >
       {renaming ? (
         <div className="context-menu-rename">
@@ -172,6 +182,14 @@ const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) =>
           }}>
             {store().viewMode === 'focus' ? 'Split Mode' : 'Focus Mode'} <span className="shortcut">Ctrl+Shift+F</span>
           </button>
+          {selectedAtOpen.length >= 2 && (
+            <button className="context-menu-item" onClick={() => {
+              store().gridSelectedTabs(selectedAtOpen);
+              onClose();
+            }}>
+              Split Selected ({selectedAtOpen.length} tabs)
+            </button>
+          )}
           <button className="context-menu-item" onClick={() => {
             const t = store().terminals.get(position.terminalId);
             if (t?.mode === 'detached') {
@@ -265,9 +283,52 @@ const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) =>
                   </button>
                 )}
               </div>
+              <button className="context-menu-item" onClick={() => {
+                store().colorizeAllTabs();
+                onClose();
+              }}>
+                {hasAnyColor ? 'Clear All Tab Colors' : 'Colorize All Tabs'}
+              </button>
             </>
           )}
           <div className="context-menu-separator" />
+          <button className="context-menu-item" onClick={() => {
+            store().toggleHideTabTitles();
+            onClose();
+          }}>
+            Hide Tab Bar <span className="context-menu-shortcut">Ctrl+Shift+B</span>
+          </button>
+          <div className="context-menu-label">Tab Bar Position</div>
+          {(['top', 'bottom', 'left', 'right'] as const).map((pos) => (
+            <button key={pos} className={`context-menu-item sub${store().tabBarPosition === pos ? ' active-check' : ''}`} onClick={() => {
+              (store() as any).setTabBarPosition(pos);
+              onClose();
+            }}>
+              {pos.charAt(0).toUpperCase() + pos.slice(1)} {store().tabBarPosition === pos ? '\u2713' : ''}
+            </button>
+          ))}
+          <div className="context-menu-separator" />
+          <button className="context-menu-item" onClick={() => {
+            store().unfreezeTerminal(position.terminalId);
+            onClose();
+          }}>
+            Unfreeze Terminal <span className="shortcut">Ctrl+Shift+U</span>
+          </button>
+          {terminal?.aiSessionId && terminal?.startupCommand && (
+            <button className="context-menu-item" onClick={() => {
+              const tid = position.terminalId;
+              const cmd = terminal.startupCommand;
+              // Send Ctrl+C twice to kill the stuck process, then re-launch
+              window.terminalAPI.writePty(tid, '\x03\x03');
+              setTimeout(() => {
+                window.terminalAPI.writePty(tid, cmd + '\r');
+              }, 500);
+              store().setFocus(tid);
+              onClose();
+            }}>
+              Restart Session
+            </button>
+          )}
           <button className="context-menu-item" onClick={() => {
             onClose();
             store().toggleCommandPalette();
@@ -323,7 +384,8 @@ const TabContextMenu: React.FC<TabContextMenuProps> = ({ position, onClose }) =>
           </button>
         </>
       )}
-    </div>
+    </div>,
+    document.body,
   );
 };
 
